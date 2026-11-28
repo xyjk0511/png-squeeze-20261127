@@ -4,6 +4,7 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { constants as zc, deflateSync, inflateSync } from 'node:zlib';
+import { optimalZlib } from './deflate.ts';
 
 const SIG = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10);
 
@@ -517,34 +518,55 @@ function compressImage(rgba: Uint8Array, width: number, height: number): Uint8Ar
       : [0, 1, 2, 3, 4, 'minsum', 'pairs', 'entropy', 'icm', 'icm_run'];
     for (const st of strategies) {
       const raw = buildFiltered(form.samples, width, height, form.bpp, st);
-      const z = deflateSync(raw, { level: 6, memLevel: 8 });
+      const z = deflateSync(raw, { level: 5, memLevel: 8 });
       const scoreBytes = z.length + form.chunkOverhead;
       candidates.push({ form, raw, scoreBytes, idat: new Uint8Array(z.buffer, z.byteOffset, z.length) });
     }
   }
 
   candidates.sort((a, b) => a.scoreBytes - b.scoreBytes);
-  const topK = candidates.slice(0, 4);
+  const topK = candidates.slice(0, 3);
 
   let bestForm = topK[0].form;
+  let bestRaw = topK[0].raw;
   let bestIdat = topK[0].idat;
   let bestTotal = topK[0].scoreBytes;
 
-  const zlibModes = [
-    { level: 9, memLevel: 9, strategy: zc.Z_DEFAULT_STRATEGY },
-    { level: 9, memLevel: 9, strategy: zc.Z_FILTERED },
-    { level: 9, memLevel: 9, strategy: zc.Z_RLE },
-  ];
-
   for (const cand of topK) {
-    for (const opts of zlibModes) {
-      const z = deflateSync(cand.raw, opts);
-      const total = z.length + cand.form.chunkOverhead;
-      if (total < bestTotal) {
-        bestTotal = total;
-        bestForm = cand.form;
-        bestIdat = new Uint8Array(z.buffer, z.byteOffset, z.length);
+    const z = deflateSync(cand.raw, { level: 9, memLevel: 9, strategy: zc.Z_DEFAULT_STRATEGY });
+    const total = z.length + cand.form.chunkOverhead;
+    if (total < bestTotal) {
+      bestTotal = total;
+      bestForm = cand.form;
+      bestRaw = cand.raw;
+      bestIdat = new Uint8Array(z.buffer, z.byteOffset, z.length);
+    }
+  }
+
+  // Test optimalZlib on winner, plus runner-up for 1-bpp (palette/grey) where screening rank can flip
+  const optCands: Array<{ form: Form; raw: Uint8Array }> = [{ form: bestForm, raw: bestRaw }];
+  if (bestForm.bpp === 1) {
+    for (const cand of topK) {
+      if (cand.raw !== bestRaw) {
+        optCands.push({ form: cand.form, raw: cand.raw });
+        break;
       }
+    }
+  }
+
+  for (const oc of optCands) {
+    const opt = optimalZlib(oc.raw, {
+      chainLimit: 192,
+      globalIters: 4,
+      blockIters: 5,
+      maxBlocks: 20,
+      fastBpp: oc.form.bpp,
+    });
+    const optTotal = opt.length + oc.form.chunkOverhead;
+    if (optTotal < bestTotal) {
+      bestTotal = optTotal;
+      bestForm = oc.form;
+      bestIdat = opt;
     }
   }
 
