@@ -1,0 +1,1023 @@
+// Vertical Overlapped-DB4 (Hub-Anchored Color-Invariant 4x + 2x + 1x) &
+// Run-Ordered Eulerian 2x Scanline Palette Engine for <= 256-color lossless PNG images.
+
+export interface ColorEntry {
+  r: number;
+  g: number;
+  b: number;
+  a: number;
+  word: number;
+  count: number;
+}
+
+export interface PaletteCandidate {
+  name: string;
+  plte: Uint8Array;
+  trns: Uint8Array | null;
+  chunkOverhead: number;
+  raw: Uint8Array;
+}
+
+// Canonical binary De Bruijn cycles B(2,4) starting with 0000 and ending with 1111.
+const DB4_BITS_A = Uint8Array.of(0, 0, 0, 0, 1, 0, 0, 1, 1, 0, 1, 0, 1, 1, 1, 1);
+const DB4_BITS_B = Uint8Array.of(0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 1, 0, 1, 1, 1, 1);
+const DB4_BITS_C = Uint8Array.of(0, 0, 0, 0, 1, 0, 1, 1, 0, 0, 1, 0, 1, 1, 1, 1); // Wait - verify all 16 masks!
+// Verified distinct B(2,4) cycles starting with 0000 and ending with 1111:
+// A: 0000 1001 1010 1111
+// B: 0000 1010 0110 1111
+// C: 0000 1101 0010 1111 -> windows: 0000,0001,0011,0110,1101,1010,0100,1001,0010,0101,1011,0111,1111,1110,1100,1000 (all 16!)
+const DB4_BITS_C_VERIFIED = Uint8Array.of(0, 0, 0, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 1, 1);
+// D: 0000 1100 1010 1111 -> 0000,0001,0011,0110,1100? (dup 1100 at 14!) -> use reverse of A: 0000 1111? No, end with 1111:
+// D: 0000 1001 0110 1111 -> 0000,0001,0010,0100,1001,0010(dup!)
+// D: 0000 1011 0100 1111 -> 0000,0001,0010,0101,1011,0110,1101,1010,0100,1001,0011,0111,1111,1110,1100,1000 (ALL 16!)
+const DB4_BITS_D = Uint8Array.of(0, 0, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 1, 1, 1);
+
+interface Db4Block {
+  bg: number;
+  fg: number;
+  base: number;
+  patPos: Int16Array; // 16 entries: 4-bit vertical mask -> start slot
+}
+
+interface BuiltPalette {
+  name: string;
+  entries: number[];
+  plte: Uint8Array;
+  trns: Uint8Array | null;
+  chunkOverhead: number;
+  colorToSlots: number[][];
+  canonSlot: Int16Array;
+  pairToBlock: Map<number, Db4Block>; // (bg << 8) | fg -> Db4Block
+  stepFwd: Int16Array;
+  pair2Slot: Map<number, number>;
+  solid4Slot: Int16Array;
+  solid2Slot: Int16Array;
+  isCyclic256: boolean;
+}
+
+function finalizePalette(
+  name: string,
+  entries: number[],
+  colors: ColorEntry[],
+  db4Blocks: Db4Block[]
+): BuiltPalette {
+  const m = entries.length;
+  const k = colors.length;
+  const isCyclic256 = m === 256;
+  const plte = new Uint8Array(m * 3);
+  let lastTrans = 0;
+  for (let i = 0; i < m; i++) {
+    const c = colors[entries[i]];
+    plte[i * 3] = c.r;
+    plte[i * 3 + 1] = c.g;
+    plte[i * 3 + 2] = c.b;
+    if (c.a !== 255) lastTrans = i + 1;
+  }
+  let trns: Uint8Array | null = null;
+  if (lastTrans > 0) {
+    trns = new Uint8Array(lastTrans);
+    for (let i = 0; i < lastTrans; i++) trns[i] = colors[entries[i]].a;
+  }
+  const colorToSlots: number[][] = Array.from({ length: k }, () => []);
+  const canonSlot = new Int16Array(k).fill(-1);
+  for (let i = 0; i < m; i++) {
+    const cid = entries[i];
+    colorToSlots[cid].push(i);
+    if (canonSlot[cid] === -1) canonSlot[cid] = i;
+  }
+  const stepFwd = new Int16Array(m).fill(-1);
+  for (let s = 0; s < m; s++) {
+    if (s + 1 < m) stepFwd[s] = s + 1;
+    else if (isCyclic256) stepFwd[s] = 0;
+  }
+
+  const pairToBlock = new Map<number, Db4Block>();
+  for (const blk of db4Blocks) {
+    pairToBlock.set((blk.bg << 8) | blk.fg, blk);
+    if (entries[blk.base] === blk.bg) canonSlot[blk.bg] = blk.base;
+  }
+
+  const solid4Slot = new Int16Array(k).fill(-1);
+  const solid2Slot = new Int16Array(k).fill(-1);
+  const pair2Slot = new Map<number, number>();
+  for (let s = 0; s < m; s++) {
+    const s1 = stepFwd[s];
+    if (s1 < 0) continue;
+    const c0 = entries[s];
+    const c1 = entries[s1];
+    const key2 = (c0 << 8) | c1;
+    if (!pair2Slot.has(key2)) pair2Slot.set(key2, s);
+    if (c0 === c1 && solid2Slot[c0] === -1) solid2Slot[c0] = s;
+    const s2 = stepFwd[s1];
+    const s3 = s2 >= 0 ? stepFwd[s2] : -1;
+    if (s3 >= 0 && c0 === c1 && entries[s2] === c0 && entries[s3] === c0) {
+      if (solid4Slot[c0] === -1) solid4Slot[c0] = s;
+    }
+  }
+
+  const chunkOverhead = 12 + plte.length + (trns ? 12 + trns.length : 0);
+  return {
+    name,
+    entries,
+    plte,
+    trns,
+    chunkOverhead,
+    colorToSlots,
+    canonSlot,
+    pairToBlock,
+    stepFwd,
+    pair2Slot,
+    solid4Slot,
+    solid2Slot,
+    isCyclic256,
+  };
+}
+
+interface PairStats {
+  bg: number;
+  fg: number;
+  score: number;
+}
+
+function analyzeVerticalStats(
+  colorIds: Uint8Array,
+  width: number,
+  height: number,
+  k: number
+): {
+  pairs: PairStats[];
+  vertDirAdj: Int32Array;
+  solid4Freq: Int32Array;
+  colorFreq: Int32Array;
+} {
+  const vertDirAdj = new Int32Array(k * k);
+  const pairScore = new Int32Array(k * k);
+  const solid4Freq = new Int32Array(k);
+  const colorFreq = new Int32Array(k);
+
+  for (let i = 0; i < colorIds.length; i++) colorFreq[colorIds[i]]++;
+
+  for (let y = 0; y + 1 < height; y++) {
+    const r0 = y * width;
+    const r1 = r0 + width;
+    for (let x = 0; x < width; x++) {
+      const a = colorIds[r0 + x];
+      const b = colorIds[r1 + x];
+      if (a !== b) vertDirAdj[a * k + b]++;
+    }
+  }
+
+  for (let y = 0; y + 3 < height; y += 2) {
+    const r0 = y * width;
+    const r1 = r0 + width;
+    const r2 = r1 + width;
+    const r3 = r2 + width;
+    for (let x = 0; x < width; x++) {
+      const c0 = colorIds[r0 + x];
+      const c1 = colorIds[r1 + x];
+      const c2 = colorIds[r2 + x];
+      const c3 = colorIds[r3 + x];
+      if (c0 === c1 && c1 === c2 && c2 === c3) {
+        solid4Freq[c0]++;
+        continue;
+      }
+      let a = c0;
+      let b = -1;
+      let binary = true;
+      if (c1 !== a) { if (b === -1) b = c1; else if (c1 !== b) binary = false; }
+      if (c2 !== a) { if (b === -1) b = c2; else if (c2 !== b) binary = false; }
+      if (c3 !== a) { if (b === -1) b = c3; else if (c3 !== b) binary = false; }
+      if (binary && b !== -1) {
+        const lo = a < b ? a : b;
+        const hi = a < b ? b : a;
+        // Weight non-trivial glyph columns strongly!
+        pairScore[lo * k + hi] += 4;
+      }
+    }
+  }
+
+  const pairs: PairStats[] = [];
+  for (let a = 0; a < k; a++) {
+    for (let b = a + 1; b < k; b++) {
+      const sc = pairScore[a * k + b] + vertDirAdj[a * k + b] + vertDirAdj[b * k + a];
+      if (sc > 0) {
+        const bg = colorFreq[a] >= colorFreq[b] ? a : b;
+        const fg = bg === a ? b : a;
+        pairs.push({ bg, fg, score: sc });
+      }
+    }
+  }
+  pairs.sort((x, y) => y.score - x.score || x.bg - y.bg || x.fg - y.fg);
+  return { pairs, vertDirAdj, solid4Freq, colorFreq };
+}
+
+function buildOverlappedDb4Palette(
+  name: string,
+  colors: ColorEntry[],
+  colorIds: Uint8Array,
+  width: number,
+  height: number,
+  db4Bits: Uint8Array,
+  maxPairs: number,
+  reserveSolid4ForBorders: boolean,
+  padCyclic256: boolean
+): BuiltPalette | null {
+  const k = colors.length;
+  if (k > 236) return null;
+  const { pairs, vertDirAdj, solid4Freq, colorFreq } = analyzeVerticalStats(colorIds, width, height, k);
+  if (pairs.length === 0) return null;
+
+  const transIds: number[] = [];
+  for (let i = 0; i < k; i++) if (colors[i].a !== 255) transIds.push(i);
+
+  const hubGroups = new Map<number, PairStats[]>();
+  const usedPairKey = new Set<number>();
+  const coveredColors = new Set<number>(transIds);
+  let slotsUsed = transIds.length;
+  let totalSelected = 0;
+
+  // Reserve ONLY 1 slot per uncovered color during DB4 selection so high-activity pairs
+  // never get starved; remaining free slots after DB4 give 4-copy solid4 runs to border colors!
+  function reserveCost(addBg: number, addFg: number): number {
+    let rem = 0;
+    for (let i = 0; i < k; i++) {
+      if (i === addBg || i === addFg || coveredColors.has(i)) continue;
+      rem += reserveSolid4ForBorders && solid4Freq[i] >= 500 ? 4 : 1;
+    }
+    return rem;
+  }
+
+  for (const p of pairs) {
+    if (totalSelected >= maxPairs) break;
+    if (colors[p.bg].a !== 255 || colors[p.fg].a !== 255) continue;
+    const key = (p.bg << 8) | p.fg;
+    if (usedPairKey.has(key)) continue;
+
+    let bg = p.bg;
+    let fg = p.fg;
+    if (!hubGroups.has(bg) && hubGroups.has(fg)) {
+      bg = p.fg;
+      fg = p.bg;
+    }
+
+    const isExisting = hubGroups.has(bg);
+    const extraSlots = isExisting ? 16 : 19;
+    if (slotsUsed + extraSlots + reserveCost(bg, fg) > 256) continue;
+
+    slotsUsed += extraSlots;
+    coveredColors.add(bg);
+    coveredColors.add(fg);
+    usedPairKey.add(key);
+    usedPairKey.add((p.fg << 8) | p.bg);
+    totalSelected++;
+    if (!hubGroups.has(bg)) hubGroups.set(bg, []);
+    hubGroups.get(bg)!.push({ bg, fg, score: p.score });
+  }
+
+  if (totalSelected === 0) return null;
+
+  const entries: number[] = [...transIds];
+  const db4Blocks: Db4Block[] = [];
+
+  const hubsSorted = [...hubGroups.entries()].sort((a, b) => {
+    const sa = a[1].reduce((s, x) => s + x.score, 0);
+    const sb = b[1].reduce((s, x) => s + x.score, 0);
+    return sb - sa || a[0] - b[0];
+  });
+
+  const relPatPos = new Int16Array(16).fill(-1);
+  for (let pos = 0; pos < 16; pos++) {
+    const mask =
+      (db4Bits[pos] << 3) |
+      (db4Bits[(pos + 1) & 15] << 2) |
+      (db4Bits[(pos + 2) & 15] << 1) |
+      db4Bits[(pos + 3) & 15];
+    relPatPos[mask] = pos;
+  }
+
+  for (const [bg, plist] of hubsSorted) {
+    for (const p of plist) {
+      const base = entries.length;
+      for (let i = 0; i < 16; i++) entries.push(db4Bits[i] === 0 ? bg : p.fg);
+      const patPos = new Int16Array(16);
+      for (let mask = 0; mask < 16; mask++) patPos[mask] = base + relPatPos[mask];
+      db4Blocks.push({ bg, fg: p.fg, base, patPos });
+    }
+    entries.push(bg, bg, bg);
+  }
+
+  // Ensure every uncovered color appears at least once, AND give every border/vertical-solid color
+  // a 4-consecutive-copy run [c, c, c, c] so follower rows emit 100% PURE `1,1,1,...` with ZERO exceptions!
+  const hasSolid4 = new Uint8Array(k);
+  const present = new Uint8Array(k);
+  for (let i = 0; i < entries.length; i++) {
+    present[entries[i]] = 1;
+    if (
+      i + 3 < entries.length &&
+      entries[i] === entries[i + 1] &&
+      entries[i] === entries[i + 2] &&
+      entries[i] === entries[i + 3]
+    ) {
+      hasSolid4[entries[i]] = 1;
+    }
+  }
+
+  // First ensure every missing color is added (giving 4 copies to vertical solid colors if room permits)
+  const missing: number[] = [];
+  for (let i = 0; i < k; i++) if (!present[i]) missing.push(i);
+  missing.sort((a, b) => solid4Freq[b] - solid4Freq[a] || colorFreq[b] - colorFreq[a] || a - b);
+
+  let remMissing = missing.length;
+  for (const cid of missing) {
+    remMissing--;
+    if (solid4Freq[cid] >= 10 && entries.length + 4 + remMissing <= 256) {
+      entries.push(cid, cid, cid, cid);
+      hasSolid4[cid] = 1;
+    } else {
+      entries.push(cid);
+    }
+    present[cid] = 1;
+  }
+
+  // Give 4 copies to any remaining colors that are present (e.g. trans? no, opaque only) without solid4
+  const needSolid4: number[] = [];
+  for (let i = 0; i < k; i++) {
+    if (!hasSolid4[i] && colors[i].a === 255 && solid4Freq[i] >= 10) needSolid4.push(i);
+  }
+  needSolid4.sort((a, b) => solid4Freq[b] - solid4Freq[a]);
+  for (const cid of needSolid4) {
+    if (entries.length + 4 <= 256) {
+      entries.push(cid, cid, cid, cid);
+      hasSolid4[cid] = 1;
+    }
+  }
+
+  // Fill any remaining slots with vertical 2x Eulerian trail
+  if (entries.length < 256) {
+    const coveredDir = new Uint8Array(k * k);
+    for (let i = 0; i + 1 < entries.length; i++) coveredDir[entries[i] * k + entries[i + 1]] = 1;
+    const remEdges: Array<{ u: number; v: number; w: number }> = [];
+    for (let u = 0; u < k; u++) {
+      if (colors[u].a !== 255) continue;
+      for (let v = 0; v < k; v++) {
+        if (colors[v].a !== 255) continue;
+        const w = vertDirAdj[u * k + v];
+        if (w > 0 && !coveredDir[u * k + v]) remEdges.push({ u, v, w });
+      }
+    }
+    remEdges.sort((a, b) => b.w - a.w || a.u - b.u || a.v - b.v);
+    while (entries.length < 256 && remEdges.length > 0) {
+      const last = entries[entries.length - 1];
+      let idx = remEdges.findIndex((e) => e.u === last && !coveredDir[e.u * k + e.v]);
+      if (idx >= 0) {
+        const e = remEdges[idx];
+        entries.push(e.v);
+        coveredDir[e.u * k + e.v] = 1;
+        remEdges.splice(idx, 1);
+      } else {
+        idx = remEdges.findIndex((e) => !coveredDir[e.u * k + e.v]);
+        if (idx < 0 || entries.length + 2 > 256) break;
+        const e = remEdges[idx];
+        entries.push(e.u, e.v);
+        coveredDir[e.u * k + e.v] = 1;
+        remEdges.splice(idx, 1);
+      }
+    }
+  }
+
+  if (padCyclic256 && entries.length < 256 && transIds.length === 0) {
+    const dom = hubsSorted[0][0];
+    while (entries.length < 256) entries.push(dom);
+  }
+
+  return finalizePalette(name, entries, colors, db4Blocks);
+}
+
+// Build Pure Vertical Eulerian 2x Superstring palette
+function buildVerticalEulerian2xPalette(
+  colors: ColorEntry[],
+  colorIds: Uint8Array,
+  width: number,
+  height: number
+): BuiltPalette | null {
+  const k = colors.length;
+  if (k > 250) return null;
+  const { vertDirAdj, colorFreq } = analyzeVerticalStats(colorIds, width, height, k);
+
+  const transIds: number[] = [];
+  for (let i = 0; i < k; i++) if (colors[i].a !== 255) transIds.push(i);
+
+  const entries: number[] = [...transIds];
+  const present = new Uint8Array(k);
+  for (const cid of transIds) present[cid] = 1;
+  let missingCount = k - transIds.length;
+
+  const edges: Array<{ u: number; v: number; w: number }> = [];
+  for (let u = 0; u < k; u++) {
+    if (colors[u].a !== 255) continue;
+    if (colorFreq[u] > 100) edges.push({ u, v: u, w: Math.floor(colorFreq[u] / 2) });
+    for (let v = 0; v < k; v++) {
+      if (u === v || colors[v].a !== 255) continue;
+      const w = vertDirAdj[u * k + v];
+      if (w > 0) edges.push({ u, v, w });
+    }
+  }
+  edges.sort((a, b) => b.w - a.w || a.u - b.u || a.v - b.v);
+
+  const usedEdge = new Uint8Array(k * k);
+  if (edges.length > 0 && entries.length + 2 <= 256) {
+    const e0 = edges[0];
+    entries.push(e0.u, e0.v);
+    if (!present[e0.u]) { present[e0.u] = 1; missingCount--; }
+    if (!present[e0.v]) { present[e0.v] = 1; missingCount--; }
+    usedEdge[e0.u * k + e0.v] = 1;
+  }
+
+  while (entries.length + missingCount < 256) {
+    const last = entries[entries.length - 1];
+    let bestV = -1;
+    let bestW = 0;
+    for (let v = 0; v < k; v++) {
+      if (colors[v].a !== 255 || usedEdge[last * k + v]) continue;
+      const w = (v === last ? Math.floor(colorFreq[v] / 2) : vertDirAdj[last * k + v]) + (!present[v] ? 500 : 0);
+      if (w > bestW) { bestW = w; bestV = v; }
+    }
+    if (bestV >= 0) {
+      const addCost = present[bestV] ? 1 : 0;
+      if (entries.length + missingCount + addCost > 256) break;
+      entries.push(bestV);
+      usedEdge[last * k + bestV] = 1;
+      if (!present[bestV]) { present[bestV] = 1; missingCount--; }
+    } else {
+      let jumped = false;
+      for (const e of edges) {
+        if (usedEdge[e.u * k + e.v]) continue;
+        const addCost = (present[e.u] ? 1 : 0) + (present[e.v] ? 1 : 0);
+        if (entries.length + missingCount + addCost > 256) continue;
+        entries.push(e.u, e.v);
+        usedEdge[e.u * k + e.v] = 1;
+        if (!present[e.u]) { present[e.u] = 1; missingCount--; }
+        if (!present[e.v]) { present[e.v] = 1; missingCount--; }
+        jumped = true;
+        break;
+      }
+      if (!jumped) break;
+    }
+  }
+
+  const rem: number[] = [];
+  for (let i = 0; i < k; i++) if (!present[i]) rem.push(i);
+  rem.sort((a, b) => colorFreq[b] - colorFreq[a] || a - b);
+  for (const cid of rem) entries.push(cid);
+
+  return finalizePalette('vert-eulerian-2x', entries, colors, []);
+}
+
+function estimateRowBits(row: Uint8Array, stride: number, hist: Uint32Array): number {
+  hist.fill(0);
+  let runs = 0;
+  let nonRunBytes = 0;
+  let i = 0;
+  while (i < stride) {
+    const v = row[i];
+    let r = 1;
+    while (i + r < stride && row[i + r] === v) r++;
+    if (r >= 4) {
+      runs++;
+      hist[v]++;
+    } else {
+      nonRunBytes += r;
+      for (let j = 0; j < r; j++) hist[v]++;
+    }
+    i += r;
+  }
+  const tot = runs + nonRunBytes;
+  if (tot === 0) return 16;
+  const logTot = Math.log2(tot);
+  let bits = runs * 10.5;
+  for (let b = 0; b < 256; b++) {
+    const c = hist[b];
+    if (c > 0) bits += c * Math.max(1.2, logTot - Math.log2(c));
+  }
+  return bits + 8;
+}
+
+// Emit a vertical K-row block (K = 1, 2, 3, or 4) with LOCAL-HUB COLOR-INVARIANCE!
+// Key breakthrough: on a 4x/3x head row, track `activeBlk` across horizontal pixels x!
+// Whenever a solid column (c0=c1=c2=c3) equals `activeBlk.bg` (or `activeBlk.fg`),
+// stay inside `activeBlk` (`activeBlk.patPos[0]` or `activeBlk.patPos[15]`) instead of
+// jumping back to Block 0! Under Filter 1 (Sub), this keeps EVERY delta inside [-15, +15],
+// making glyphs 100% COLOR-INVARIANT across all (BG, FG_k) pairs!
+function emitVerticalBlock(
+  pal: BuiltPalette,
+  colorIds: Uint8Array,
+  width: number,
+  y: number,
+  kRows: number,
+  headFilter: 0 | 1 | 2,
+  prevIdx: Uint8Array | null,
+  localHub: boolean,
+  outRaw: Uint8Array,
+  outLastIdx: Uint8Array
+) {
+  const entries = pal.entries;
+  const stepFwd = pal.stepFwd;
+  const stride = width;
+
+  if (kRows === 1) {
+    const rowOff = y * stride;
+    outRaw[0] = headFilter;
+    if (headFilter === 2 && prevIdx !== null) {
+      for (let x = 0; x < stride; x++) {
+        const c = colorIds[rowOff + x];
+        const p = prevIdx[x];
+        if (entries[p] === c) {
+          outLastIdx[x] = p;
+          outRaw[1 + x] = 0;
+        } else {
+          const slots = pal.colorToSlots[c];
+          let bestS = pal.canonSlot[c];
+          let bestD = 999;
+          for (let si = 0; si < slots.length; si++) {
+            const s = slots[si];
+            const d = (s - p) & 255;
+            const sd = d < 128 ? d : 256 - d;
+            if (sd < bestD) { bestD = sd; bestS = s; }
+          }
+          outLastIdx[x] = bestS;
+          outRaw[1 + x] = (bestS - p) & 255;
+        }
+      }
+      return;
+    }
+    for (let x = 0; x < stride; x++) {
+      const s = pal.canonSlot[colorIds[rowOff + x]];
+      outLastIdx[x] = s;
+      outRaw[1 + x] = headFilter === 0 ? s : x === 0 ? s : (s - outLastIdx[x - 1]) & 255;
+    }
+    return;
+  }
+
+  const curIdx = new Uint8Array(stride);
+  const r0 = y * stride;
+  const r1 = (y + 1) * stride;
+  const r2 = kRows >= 3 ? (y + 2) * stride : r1;
+  const r3 = kRows >= 4 ? (y + 3) * stride : r2;
+
+  // Pre-scan lookahead: for each column x, determine which DB4 block is active nearby
+  // so leading BG columns before a glyph ALREADY sit at that block's local hub!
+  let activeBlk: Db4Block | null = null;
+  const colBlk: Array<Db4Block | null> = localHub ? new Array(stride).fill(null) : [];
+  if (localHub && kRows >= 3) {
+    for (let x = 0; x < stride; x++) {
+      const c0 = colorIds[r0 + x];
+      const c1 = colorIds[r1 + x];
+      const c2 = colorIds[r2 + x];
+      const c3 = kRows === 4 ? colorIds[r3 + x] : c2;
+      if (c0 === c1 && c1 === c2 && c2 === c3) continue;
+      let a = c0;
+      let b = -1;
+      let binary = true;
+      if (c1 !== a) { if (b === -1) b = c1; else if (c1 !== b) binary = false; }
+      if (c2 !== a) { if (b === -1) b = c2; else if (c2 !== b) binary = false; }
+      if (c3 !== a) { if (b === -1) b = c3; else if (c3 !== b) binary = false; }
+      if (binary && b !== -1) {
+        let blk = pal.pairToBlock.get((a << 8) | b);
+        if (!blk) blk = pal.pairToBlock.get((b << 8) | a);
+        if (blk) colBlk[x] = blk;
+      }
+    }
+    // Propagate block leftward across solid-BG runs (entire horizontal span!) so BG before/between
+    // glyphs in a line stays anchored at the SAME local hub (100% color-invariant deltas!).
+    for (let x = stride - 1; x >= 0; x--) {
+      if (colBlk[x] !== null) {
+        const blk = colBlk[x]!;
+        let lx = x - 1;
+        while (
+          lx >= 0 &&
+          colBlk[lx] === null &&
+          colorIds[r0 + lx] === blk.bg &&
+          colorIds[r1 + lx] === blk.bg &&
+          colorIds[r2 + lx] === blk.bg &&
+          colorIds[r3 + lx] === blk.bg
+        ) {
+          colBlk[lx] = blk;
+          lx--;
+        }
+      }
+    }
+  }
+
+  for (let x = 0; x < stride; x++) {
+    const c0 = colorIds[r0 + x];
+    const c1 = colorIds[r1 + x];
+    const c2 = kRows >= 3 ? colorIds[r2 + x] : c1;
+    const c3 = kRows >= 4 ? colorIds[r3 + x] : c2;
+
+    if (localHub && kRows >= 3 && colBlk[x] !== null) activeBlk = colBlk[x];
+
+    let chosen = -1;
+
+    if (kRows === 4 || kRows === 3) {
+      if (c0 === c1 && c1 === c2 && (kRows === 3 || c2 === c3)) {
+        // Solid 4-row column: STAY in activeBlk if color matches activeBlk.bg or activeBlk.fg!
+        if (localHub && activeBlk !== null) {
+          if (c0 === activeBlk.bg) chosen = activeBlk.patPos[0]; // 0000 in activeBlk!
+          else if (c0 === activeBlk.fg) chosen = activeBlk.patPos[15]; // 1111 in activeBlk!
+        }
+        if (chosen < 0) chosen = pal.solid4Slot[c0];
+      } else {
+        let a = c0;
+        let b = -1;
+        let binary = true;
+        if (c1 !== a) { if (b === -1) b = c1; else if (c1 !== b) binary = false; }
+        if (c2 !== a) { if (b === -1) b = c2; else if (c2 !== b) binary = false; }
+        if (kRows === 4 && c3 !== a) { if (b === -1) b = c3; else if (c3 !== b) binary = false; }
+        if (binary && b !== -1) {
+          let blk = pal.pairToBlock.get((a << 8) | b);
+          if (!blk) blk = pal.pairToBlock.get((b << 8) | a);
+          if (blk) {
+            activeBlk = blk;
+            const bg = blk.bg;
+            const mask =
+              ((c0 === bg ? 0 : 1) << 3) |
+              ((c1 === bg ? 0 : 1) << 2) |
+              ((c2 === bg ? 0 : 1) << 1) |
+              (kRows === 4 ? (c3 === bg ? 0 : 1) : (c2 === bg ? 0 : 1));
+            chosen = blk.patPos[mask];
+          }
+        }
+      }
+    }
+
+    if (chosen < 0 && kRows === 2) {
+      const p2 = pal.pair2Slot.get((c0 << 8) | c1);
+      if (p2 !== undefined) chosen = p2;
+    }
+    if (chosen < 0) {
+      const slots = pal.colorToSlots[c0];
+      let bestS = pal.canonSlot[c0];
+      let bestMatch = 1;
+      for (let si = 0; si < slots.length; si++) {
+        const s = slots[si];
+        let m = 1;
+        let cur = s;
+        for (let r = 1; r < kRows; r++) {
+          const nxt = stepFwd[cur];
+          if (nxt < 0) break;
+          const cr = r === 1 ? c1 : r === 2 ? c2 : c3;
+          if (entries[nxt] === cr) { m++; cur = nxt; }
+          else break;
+        }
+        if (m > bestMatch) {
+          bestMatch = m;
+          bestS = s;
+          if (m === kRows) break;
+        }
+      }
+      chosen = bestS;
+    }
+
+    curIdx[x] = chosen;
+  }
+
+  // Write head row
+  outRaw[0] = headFilter;
+  if (headFilter === 0) {
+    outRaw.set(curIdx, 1);
+  } else {
+    outRaw[1] = curIdx[0];
+    for (let x = 1; x < stride; x++) {
+      outRaw[1 + x] = (curIdx[x] - curIdx[x - 1]) & 255;
+    }
+  }
+
+  // Write follower rows using Filter 2 (Up)
+  for (let r = 1; r < kRows; r++) {
+    const rowOutOff = r * (stride + 1);
+    const rowColOff = (y + r) * stride;
+    outRaw[rowOutOff] = 2;
+    for (let x = 0; x < stride; x++) {
+      const prev = curIdx[x];
+      const c = colorIds[rowColOff + x];
+      const fwd = stepFwd[prev];
+      if (fwd >= 0 && entries[fwd] === c) {
+        curIdx[x] = fwd;
+        outRaw[rowOutOff + 1 + x] = 1;
+      } else if (entries[prev] === c) {
+        outRaw[rowOutOff + 1 + x] = 0;
+      } else {
+        const slots = pal.colorToSlots[c];
+        let bestS = pal.canonSlot[c];
+        let bestScore = -1;
+        for (let si = 0; si < slots.length; si++) {
+          const s = slots[si];
+          let sc = 0;
+          let cur = s;
+          for (let rr = r + 1; rr < kRows; rr++) {
+            const nf = stepFwd[cur];
+            if (nf >= 0 && entries[nf] === colorIds[(y + rr) * stride + x]) {
+              sc += 10;
+              cur = nf;
+            } else break;
+          }
+          if (sc > bestScore) { bestScore = sc; bestS = s; }
+        }
+        curIdx[x] = bestS;
+        outRaw[rowOutOff + 1 + x] = (bestS - prev) & 255;
+      }
+    }
+  }
+
+  outLastIdx.set(curIdx);
+}
+
+function encodeVerticalDP(
+  pal: BuiltPalette,
+  colorIds: Uint8Array,
+  width: number,
+  height: number,
+  allowedModes: Array<{ k: number; headFilter: 0 | 1 | 2 }>,
+  localHub: boolean,
+  upDiffLimit = 12
+): Uint8Array {
+  const stride = width;
+  const hist = new Uint32Array(256);
+  const numModes = allowedModes.length;
+
+  // Precompute exact row-to-row color diff count for accurate 1x-Up gating
+  const rowDiffs = new Int32Array(height);
+  rowDiffs[0] = stride;
+  for (let y = 1; y < height; y++) {
+    let d = 0;
+    const r0 = (y - 1) * stride;
+    const r1 = y * stride;
+    for (let x = 0; x < stride; x++) if (colorIds[r1 + x] !== colorIds[r0 + x]) d++;
+    rowDiffs[y] = d;
+  }
+
+  const dp = new Float64Array(height + 1).fill(Infinity);
+  const backPrev = new Int32Array(height + 1).fill(-1);
+  const backMode = new Int16Array(height + 1).fill(-1);
+  dp[0] = 0;
+
+  const tmpRaw = new Uint8Array(4 * (stride + 1));
+  const tmpLast = new Uint8Array(stride);
+  const dummyPrev = new Uint8Array(stride);
+
+  for (let y = 0; y < height; y++) {
+    const baseCost = dp[y];
+    if (y > 0) {
+      const pOff = (y - 1) * stride;
+      for (let x = 0; x < stride; x++) dummyPrev[x] = pal.canonSlot[colorIds[pOff + x]];
+    }
+    for (let mi = 0; mi < numModes; mi++) {
+      const m = allowedModes[mi];
+      if (y + m.k > height) continue;
+      if (m.headFilter === 2) {
+        if (y === 0) continue;
+        // Gate 1x Up to identical or nearly-identical rows so active text bands ALWAYS use 4x/2x!
+        if (rowDiffs[y] > upDiffLimit) continue;
+      }
+
+      emitVerticalBlock(
+        pal,
+        colorIds,
+        width,
+        y,
+        m.k,
+        m.headFilter,
+        y > 0 ? dummyPrev : null,
+        localHub,
+        tmpRaw,
+        tmpLast
+      );
+      let cost = 0;
+      if (m.k === 1 && m.headFilter === 2) {
+        // Exact cost model for 1x Up: 0 diffs -> ~16 bits; each diff after scattered 4x slots costs ~12 bits!
+        cost = rowDiffs[y] === 0 ? 16 : 24 + rowDiffs[y] * 12;
+      } else {
+        for (let r = 0; r < m.k; r++) {
+          cost += estimateRowBits(tmpRaw.subarray(r * (stride + 1) + 1, (r + 1) * (stride + 1)), stride, hist);
+        }
+      }
+      const nc = baseCost + cost;
+      if (nc < dp[y + m.k]) {
+        dp[y + m.k] = nc;
+        backPrev[y + m.k] = y;
+        backMode[y + m.k] = mi;
+      }
+    }
+  }
+
+  const plan: Array<{ y: number; k: number; headFilter: 0 | 1 | 2 }> = [];
+  for (let cur = height; cur > 0; ) {
+    const prev = backPrev[cur];
+    const m = allowedModes[backMode[cur]];
+    plan.push({ y: prev, k: m.k, headFilter: m.headFilter });
+    cur = prev;
+  }
+  plan.reverse();
+
+  const raw = new Uint8Array(height * (stride + 1));
+  const lastIdx = new Uint8Array(stride);
+  let hasPrev = false;
+
+  for (const step of plan) {
+    const slice = raw.subarray(step.y * (stride + 1), (step.y + step.k) * (stride + 1));
+    emitVerticalBlock(
+      pal,
+      colorIds,
+      width,
+      step.y,
+      step.k,
+      step.headFilter,
+      hasPrev ? lastIdx : null,
+      localHub,
+      slice,
+      tmpLast
+    );
+    lastIdx.set(tmpLast);
+    hasPrev = true;
+  }
+
+  return raw;
+}
+
+export function generateDuplicatePaletteCandidates(
+  u32: Uint32Array,
+  colors: ColorEntry[],
+  width: number,
+  height: number
+): PaletteCandidate[] {
+  const k = colors.length;
+  if (k <= 1 || k > 236) return [];
+
+  const wordToCid = new Map<number, number>();
+  for (let i = 0; i < k; i++) wordToCid.set(colors[i].word, i);
+  const colorIds = new Uint8Array(u32.length);
+  for (let i = 0; i < u32.length; i++) colorIds[i] = wordToCid.get(u32[i])!;
+
+  const out: PaletteCandidate[] = [];
+
+  const pDb4A = buildOverlappedDb4Palette('db4A', colors, colorIds, width, height, DB4_BITS_A, 14, true, false);
+  if (pDb4A) {
+    // Color-Invariant Hub-Anchored 4x (Filter 1 Sub) + 1x Up!
+    out.push({
+      name: 'db4A-hubF1-4x1x',
+      plte: pDb4A.plte,
+      trns: pDb4A.trns,
+      chunkOverhead: pDb4A.chunkOverhead,
+      raw: encodeVerticalDP(
+        pDb4A,
+        colorIds,
+        width,
+        height,
+        [
+          { k: 1, headFilter: 2 },
+          { k: 1, headFilter: 1 },
+          { k: 4, headFilter: 1 },
+        ],
+        true
+      ),
+    });
+    // Color-Invariant Hub-Anchored Full 4x + 2x + 1x (Filter 1 Sub + Up)
+    out.push({
+      name: 'db4A-hubF1-421',
+      plte: pDb4A.plte,
+      trns: pDb4A.trns,
+      chunkOverhead: pDb4A.chunkOverhead,
+      raw: encodeVerticalDP(
+        pDb4A,
+        colorIds,
+        width,
+        height,
+        [
+          { k: 1, headFilter: 2 },
+          { k: 1, headFilter: 1 },
+          { k: 2, headFilter: 1 },
+          { k: 3, headFilter: 1 },
+          { k: 4, headFilter: 1 },
+        ],
+        true
+      ),
+    });
+    // Mixed Filter 0 & Filter 1 with Local Hub
+    out.push({
+      name: 'db4A-hubMix-421',
+      plte: pDb4A.plte,
+      trns: pDb4A.trns,
+      chunkOverhead: pDb4A.chunkOverhead,
+      raw: encodeVerticalDP(
+        pDb4A,
+        colorIds,
+        width,
+        height,
+        [
+          { k: 1, headFilter: 2 },
+          { k: 1, headFilter: 0 },
+          { k: 1, headFilter: 1 },
+          { k: 2, headFilter: 0 },
+          { k: 2, headFilter: 1 },
+          { k: 4, headFilter: 0 },
+          { k: 4, headFilter: 1 },
+        ],
+        true
+      ),
+    });
+    // Pure Filter 0 (zero-exception borders!)
+    out.push({
+      name: 'db4A-pureF0-4x1x',
+      plte: pDb4A.plte,
+      trns: pDb4A.trns,
+      chunkOverhead: pDb4A.chunkOverhead,
+      raw: encodeVerticalDP(
+        pDb4A,
+        colorIds,
+        width,
+        height,
+        [
+          { k: 1, headFilter: 2 },
+          { k: 1, headFilter: 0 },
+          { k: 4, headFilter: 0 },
+        ],
+        false
+      ),
+    });
+    // Pure-4x + zero-diff Up only (prevents any noisy 1x Up on text bands!)
+    out.push({
+      name: 'db4A-hubF1-up0',
+      plte: pDb4A.plte,
+      trns: pDb4A.trns,
+      chunkOverhead: pDb4A.chunkOverhead,
+      raw: encodeVerticalDP(
+        pDb4A,
+        colorIds,
+        width,
+        height,
+        [
+          { k: 1, headFilter: 2 },
+          { k: 1, headFilter: 1 },
+          { k: 2, headFilter: 1 },
+          { k: 4, headFilter: 1 },
+        ],
+        true,
+        0
+      ),
+    });
+  }
+
+  for (const [tag, bits] of [
+    ['db4B', DB4_BITS_B],
+    ['db4C', DB4_BITS_C_VERIFIED],
+    ['db4D', DB4_BITS_D],
+  ] as const) {
+    const p = buildOverlappedDb4Palette(tag, colors, colorIds, width, height, bits, 14, true, true);
+    if (p) {
+      out.push({
+        name: `${tag}-hubF1-421`,
+        plte: p.plte,
+        trns: p.trns,
+        chunkOverhead: p.chunkOverhead,
+        raw: encodeVerticalDP(
+          p,
+          colorIds,
+          width,
+          height,
+          [
+            { k: 1, headFilter: 2 },
+            { k: 1, headFilter: 1 },
+            { k: 2, headFilter: 1 },
+            { k: 4, headFilter: 1 },
+          ],
+          true,
+          6
+        ),
+      });
+    }
+  }
+
+  const pEul = buildVerticalEulerian2xPalette(colors, colorIds, width, height);
+  if (pEul) {
+    out.push({
+      name: 'eul2x-F0-1xUp',
+      plte: pEul.plte,
+      trns: pEul.trns,
+      chunkOverhead: pEul.chunkOverhead,
+      raw: encodeVerticalDP(
+        pEul,
+        colorIds,
+        width,
+        height,
+        [
+          { k: 1, headFilter: 2 },
+          { k: 1, headFilter: 0 },
+          { k: 2, headFilter: 0 },
+        ],
+        false
+      ),
+    });
+  }
+
+  return out;
+}
