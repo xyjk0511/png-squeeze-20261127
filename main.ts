@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { deflateSync, inflateSync } from 'node:zlib';
 import { optimalZlib, wasmRankBytes } from './deflate.ts';
 import { generateFilterCandidates, paeth } from './filter.ts';
-import { type ColorEntry, generateDuplicatePaletteCandidates } from './palette.ts';
+import { type ColorEntry, generateClusteredGreyCandidate, generateDuplicatePaletteCandidates } from './palette.ts';
 
 const SIG = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10);
 
@@ -296,18 +296,60 @@ function compressImage(rgba: Uint8Array, width: number, height: number): Uint8Ar
       }
     }
     const chunkOverhead = trns ? 12 + trns.length : 0;
-    const filts = generateFilterCandidates(samples, width, height, bpp, false);
-    for (const f of filts.slice(0, 3)) {
+
+    // 2a. Auto-Clustered Multi-Hub Grey PLTE + Column Viterbi DP for high-color grey images with free slots!
+    let strongCluster = false;
+    if (ct === 0 && colours !== null && colours.length > 32 && colours.length <= 252) {
+      const cg = generateClusteredGreyCandidate(samples, width, height);
+      if (cg) {
+        const cgFilts = generateFilterCandidates(cg.samples, width, height, 1, false);
+        for (const f of cgFilts.slice(0, 2)) {
+          candidates.push({
+            tag: `${cg.name}:${f.name}`,
+            colourType: 3,
+            bpp: 1,
+            plte: cg.plte,
+            trns: null,
+            chunkOverhead: cg.chunkOverhead,
+            raw: f.raw,
+            screenTotal: f.screenBytes + cg.chunkOverhead,
+          });
+        }
+        strongCluster = true;
+      }
+    }
+
+    if (strongCluster) {
+      // Still include fast ct=0 F0 safety check in case F0 dominates (like crisp grey UI)
+      const f0Raw = new Uint8Array(height * (width + 1));
+      for (let y = 0; y < height; y++) {
+        f0Raw[y * (width + 1)] = 0;
+        f0Raw.set(samples.subarray(y * width, (y + 1) * width), y * (width + 1) + 1);
+      }
       candidates.push({
-        tag: `ch${ct}:${f.name}`,
-        colourType: ct,
-        bpp,
+        tag: 'ch0:f0',
+        colourType: 0,
+        bpp: 1,
         plte: null,
         trns,
         chunkOverhead,
-        raw: f.raw,
-        screenTotal: f.screenBytes + chunkOverhead,
+        raw: f0Raw,
+        screenTotal: deflateSync(f0Raw, { level: 6, memLevel: 8 }).length + chunkOverhead,
       });
+    } else {
+      const filts = generateFilterCandidates(samples, width, height, bpp, false);
+      for (const f of filts.slice(0, 3)) {
+        candidates.push({
+          tag: `ch${ct}:${f.name}`,
+          colourType: ct,
+          bpp,
+          plte: null,
+          trns,
+          chunkOverhead,
+          raw: f.raw,
+          screenTotal: f.screenBytes + chunkOverhead,
+        });
+      }
     }
   }
 
