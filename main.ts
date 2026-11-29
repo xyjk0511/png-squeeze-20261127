@@ -390,15 +390,15 @@ function compressImage(rgba: Uint8Array, width: number, height: number): Uint8Ar
   let bestIdat = refined[0].z9;
   let bestTotal = refined[0].z9Total;
 
-  // Run Run-Keyed BT4 + True-Pareto + 1D-DP Block-Split Zopfli++ WASM SIMD128 Optimal DEFLATE (<= 26s local!)
+  // Run Run-Keyed BT4 + True-Pareto + 1D-DP Block-Split + Homotopy Escape Zopfli++ WASM SIMD128 Optimal DEFLATE!
   const c = refined[0].cand;
   const isLarge = c.raw.length > 2000000;
   const opt = optimalZlib(c.raw, {
-    chainLimit: isLarge ? 8 : 14,
-    chain4Limit: isLarge ? 40 : 96,
-    globalIters: 2,
-    blockIters: isLarge ? 5 : 6,
-    maxBlocks: 36,
+    chainLimit: isLarge ? 8 : 16,
+    chain4Limit: isLarge ? 44 : 112,
+    globalIters: isLarge ? 2 : 3,
+    blockIters: isLarge ? 5 : 7,
+    maxBlocks: isLarge ? 38 : 44,
     fastBpp: c.bpp,
     rowStride: width * c.bpp + 1,
   });

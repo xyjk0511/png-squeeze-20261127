@@ -1177,21 +1177,104 @@ function generateCoset16Db4Candidates(
         plte[s * 3 + 1] = c.g;
         plte[s * 3 + 2] = c.b;
       }
-      return { plte, trns: null, chunkOverhead: 12 + 768, raw: fullRaw };
+      return { plte, trns: null, chunkOverhead: 12 + 768, raw: fullRaw, canonSlot };
     }
 
-    const scored: Array<{ cycIdx: number; z4: number; cand: PaletteCandidate }> = [];
+    const scored: Array<{ cycIdx: number; z4: number; cand: PaletteCandidate; canonSlot: Int32Array }> = [];
     for (let cycIdx = 0; cycIdx < ALL_DB4_CYCLES.length; cycIdx++) {
       const built = buildForCycle(ALL_DB4_CYCLES[cycIdx], 0);
       const z4 = deflateSync(built.raw, { level: 4, memLevel: 8 }).length;
       scored.push({
         cycIdx,
         z4,
-        cand: { name: `coset16-p${maxPairs}-c${cycIdx}-cap${non16Cap}`, ...built },
+        canonSlot: built.canonSlot,
+        cand: {
+          name: `coset16-p${maxPairs}-c${cycIdx}-cap${non16Cap}`,
+          plte: built.plte,
+          trns: built.trns,
+          chunkOverhead: built.chunkOverhead,
+          raw: built.raw,
+        },
       });
     }
     scored.sort((a, b) => a.z4 - b.z4);
-    return scored.slice(0, keepTop).map((s) => s.cand);
+    const winners = scored.slice(0, keepTop);
+    const rowLen = width + 1;
+    for (const w of winners) {
+      // Clean Contiguous Prefix & Suffix F0-Gate on each winning cycle:
+      // Replaces sparse top/bottom regions (e.g. 2x-scaled headers or sparse status bars) where pure canonSlot F0
+      // beats Coset-16 cleanly without polluting the dense 4x core!
+      const raw = w.cand.raw;
+      const f0Raw = new Uint8Array(height * rowLen);
+      for (let r = 0; r < height; r++) {
+        f0Raw[r * rowLen] = 0;
+        const o = r * width;
+        const ro = r * rowLen + 1;
+        for (let x = 0; x < width; x++) f0Raw[ro + x] = w.canonSlot[colorIds[o + x]];
+      }
+      const B = 16;
+      const nB = Math.ceil(height / B);
+      const deltas = new Int32Array(nB);
+      for (let b = 0; b < nB; b++) {
+        const y0 = b * B;
+        const y1 = Math.min(height, y0 + B);
+        const zC = deflateSync(raw.subarray(y0 * rowLen, y1 * rowLen), { level: 6, memLevel: 8 }).length;
+        const zF = deflateSync(f0Raw.subarray(y0 * rowLen, y1 * rowLen), { level: 6, memLevel: 8 }).length;
+        deltas[b] = zF - zC;
+      }
+      let bestP = 0;
+      let curP = 0;
+      let bestPS = -40;
+      for (let b = 0; b < nB; b++) {
+        curP += deltas[b];
+        if (curP < bestPS) {
+          bestPS = curP;
+          bestP = Math.min(height, (b + 1) * B);
+        }
+      }
+      if (bestP >= 32) {
+        const winLo = Math.max(16, bestP - 16);
+        const winHi = Math.min(height - 16, bestP + 16);
+        let snapP = bestP;
+        let snapCost = Infinity;
+        for (let y = winLo; y <= winHi; y++) {
+          if (raw[y * rowLen] === 2) continue;
+          const zL = deflateSync(f0Raw.subarray(Math.max(0, y - 32) * rowLen, y * rowLen), { level: 6, memLevel: 8 }).length;
+          const zR = deflateSync(raw.subarray(y * rowLen, Math.min(height, y + 32) * rowLen), { level: 6, memLevel: 8 }).length;
+          if (zL + zR < snapCost) { snapCost = zL + zR; snapP = y; }
+        }
+        bestP = snapP;
+        raw.set(f0Raw.subarray(0, bestP * rowLen), 0);
+      } else {
+        bestP = 0;
+      }
+      let bestS = height;
+      let curS = 0;
+      let bestSS = -40;
+      for (let b = nB - 1; b >= 0; b--) {
+        if (b * B < bestP) break;
+        curS += deltas[b];
+        if (curS < bestSS) {
+          bestSS = curS;
+          bestS = b * B;
+        }
+      }
+      if (height - bestS >= 24) {
+        const winLo = Math.max(bestP + 16, bestS - 16);
+        const winHi = Math.min(height - 16, bestS + 16);
+        let snapS = bestS;
+        let snapCost = Infinity;
+        for (let y = winLo; y <= winHi; y++) {
+          if (raw[y * rowLen] === 2) continue;
+          const zL = deflateSync(raw.subarray(Math.max(bestP, y - 32) * rowLen, y * rowLen), { level: 6, memLevel: 8 }).length;
+          const zR = deflateSync(f0Raw.subarray(y * rowLen, Math.min(height, y + 32) * rowLen), { level: 6, memLevel: 8 }).length;
+          if (zL + zR < snapCost) { snapCost = zL + zR; snapS = y; }
+        }
+        bestS = snapS;
+        if (height - bestS >= 16) raw.set(f0Raw.subarray(bestS * rowLen), bestS * rowLen);
+      }
+    }
+    return winners.map((s) => s.cand);
   }
 
   const out: PaletteCandidate[] = [];
