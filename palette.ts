@@ -958,6 +958,94 @@ function generateCoset16Db4Candidates(
     if (chosenPairs.length === 0) return [];
     chosenPairs.sort((a, b) => a.bg - b.bg || (pairCnt.get(b.key)! - pairCnt.get(a.key)!));
 
+    // Within-BG co-occurrence TSP ordering: preserves exact BG grouping while minimizing
+    // horizontal coset-switch deltas between adjacent syntax/UI foreground colors sharing a BG!
+    if (chosenPairs.length >= 3) {
+      const P = chosenPairs.length;
+      const tmpMap = new Map<number, number>();
+      for (let i = 0; i < P; i++) tmpMap.set(chosenPairs[i].key, i);
+      const cooc = new Int32Array(P * P);
+      for (let y = 0; y < height; ) {
+        if (y > 0 && ident[y]) { y++; continue; }
+        let y1 = y + 1;
+        while (y1 < height && !ident[y1]) y1++;
+        for (let yy = y; yy + 4 <= y1; yy += 4) {
+          const o0 = yy * width, o1 = o0 + width, o2 = o1 + width, o3 = o2 + width;
+          let prevIdx = -1;
+          for (let x = 0; x < width; x++) {
+            const c0 = colorIds[o0 + x], c1 = colorIds[o1 + x], c2 = colorIds[o2 + x], c3 = colorIds[o3 + x];
+            if (c0 === c1 && c0 === c2 && c0 === c3) continue;
+            let b = -1, ok = true;
+            if (c1 !== c0) b = c1;
+            if (c2 !== c0) { if (b === -1) b = c2; else if (c2 !== b) ok = false; }
+            if (ok && c3 !== c0) { if (b === -1) b = c3; else if (c3 !== b) ok = false; }
+            if (ok && b !== -1) {
+              const idx = tmpMap.get((Math.min(c0, b) << 8) | Math.max(c0, b));
+              if (idx !== undefined) {
+                if (prevIdx >= 0 && prevIdx !== idx) {
+                  cooc[prevIdx * P + idx]++;
+                  cooc[idx * P + prevIdx]++;
+                }
+                prevIdx = idx;
+              }
+            }
+          }
+        }
+        y = y1;
+      }
+      const reordered: typeof chosenPairs = [];
+      for (let i = 0; i < P; ) {
+        let j = i + 1;
+        while (j < P && chosenPairs[j].bg === chosenPairs[i].bg) j++;
+        const grp: number[] = [];
+        for (let t = i; t < j; t++) grp.push(t);
+        if (grp.length <= 2) {
+          for (const t of grp) reordered.push(chosenPairs[t]);
+        } else {
+          const usedG = new Uint8Array(grp.length);
+          const ord = [grp[0]];
+          usedG[0] = 1;
+          while (ord.length < grp.length) {
+            const last = ord[ord.length - 1];
+            let bestIdx = -1, bestW = -1;
+            for (let gi = 0; gi < grp.length; gi++) {
+              if (usedG[gi]) continue;
+              const w = cooc[last * P + grp[gi]];
+              if (w > bestW) { bestW = w; bestIdx = gi; }
+            }
+            usedG[bestIdx] = 1;
+            ord.push(grp[bestIdx]);
+          }
+          const evalOrd = (o: number[]) => {
+            let s = 0;
+            for (let a = 0; a < o.length; a++) {
+              for (let b = a + 1; b < o.length; b++) {
+                const d = b - a;
+                s += cooc[o[a] * P + o[b]] * (d === 1 ? 10 : d === 2 ? 4 : d === 3 ? 2 : 0);
+              }
+            }
+            return s;
+          };
+          let curS = evalOrd(ord);
+          let imp = true;
+          while (imp) {
+            imp = false;
+            for (let a = 0; a < ord.length; a++) {
+              for (let b = a + 1; b < ord.length; b++) {
+                const tmp = ord[a]; ord[a] = ord[b]; ord[b] = tmp;
+                const ns = evalOrd(ord);
+                if (ns > curS) { curS = ns; imp = true; }
+                else { ord[b] = ord[a]; ord[a] = tmp; }
+              }
+            }
+          }
+          for (const t of ord) reordered.push(chosenPairs[t]);
+        }
+        i = j;
+      }
+      chosenPairs.splice(0, P, ...reordered);
+    }
+
     const blkMap = new Map<number, { k: number; bg: number; fg: number }>();
     const bgCoset = new Map<number, number>();
     const fgBlks = new Map<number, Array<{ k: number; bg: number; fg: number }>>();
@@ -1007,7 +1095,11 @@ function generateCoset16Db4Candidates(
       for (let c = 0; c < k; c++) if (solidSlot[c] === -1 && solid4[c] >= 10) need4.push(c);
       need4.sort((a, b) => solid4[b] - solid4[a] || a - b);
       for (const c of need4) {
-        const fc = freeCosets.find((f) => f.nextT + 4 <= 16);
+        let fc: { k: number; nextT: number } | undefined;
+        let bestT = 99;
+        for (const f of freeCosets) {
+          if (f.nextT + 4 <= 16 && f.nextT < bestT) { bestT = f.nextT; fc = f; }
+        }
         if (fc) {
           for (let r = 0; r < 4; r++) pal[fc.k + 16 * (fc.nextT + r)] = c;
           fc.nextT += 4;
@@ -1124,8 +1216,15 @@ function generateCoset16Db4Candidates(
               } else if (curBlk && curBlk.bg === c0) {
                 for (let r = 0; r < 4; r++) fullIdx[(yy + r) * width + x] = (curBlk.k + 16 * r) & 0xff;
               } else if (bgCoset.has(c0)) {
-                const ck = bgCoset.get(c0)!;
-                for (let r = 0; r < 4; r++) fullIdx[(yy + r) * width + x] = (ck + 16 * r) & 0xff;
+                let nx = x + 1;
+                while (nx < width && colType[nx] === 2 && colSolidC[nx] === c0) nx++;
+                if (nx < width && colType[nx] === 1 && colBlk[nx]!.bg === c0) {
+                  curBlk = colBlk[nx]!;
+                  for (let r = 0; r < 4; r++) fullIdx[(yy + r) * width + x] = (curBlk.k + 16 * r) & 0xff;
+                } else {
+                  const ck = bgCoset.get(c0)!;
+                  for (let r = 0; r < 4; r++) fullIdx[(yy + r) * width + x] = (ck + 16 * r) & 0xff;
+                }
               } else if (solidSlot[c0] >= 0) {
                 const s0 = solidSlot[c0];
                 for (let r = 0; r < 4; r++) fullIdx[(yy + r) * width + x] = (s0 + 16 * r) & 0xff;
@@ -1279,7 +1378,7 @@ function generateCoset16Db4Candidates(
 
   const out: PaletteCandidate[] = [];
   out.push(...buildConfigCandidates(14, 12, 2));
-  out.push(...buildConfigCandidates(15, 40, 2));
+  out.push(...buildConfigCandidates(15, 120, 2));
   return out;
 }
 

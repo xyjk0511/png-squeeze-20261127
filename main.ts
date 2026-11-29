@@ -371,10 +371,10 @@ function compressImage(rgba: Uint8Array, width: number, height: number): Uint8Ar
   }
   refined.sort((a, b) => a.z9Total - b.z9Total);
 
-  // Fast WASM-Rank tiebreak: wider 5% window on fast 1-bpp (zlib9 mis-ranks Eulerian 2x!), 0.8% on 3-4 bpp
+  // Fast WASM-Rank tiebreak: wider 5% window on fast 1-bpp (zlib9 mis-ranks Eulerian 2x!), 0.4% on 3-4 bpp
   const is1bpp = refined[0].cand.bpp === 1;
-  const rankThresh = is1bpp ? 1.05 : 1.008;
-  const maxRank = is1bpp ? 4 : 2;
+  const rankThresh = is1bpp ? 1.05 : 1.004;
+  const maxRank = is1bpp ? 3 : 2;
   if (refined.length >= 2 && refined[1].z9Total <= refined[0].z9Total * rankThresh) {
     let rankedCnt = 0;
     for (let i = 0; i < refined.length && rankedCnt < maxRank; i++) {
@@ -393,12 +393,13 @@ function compressImage(rgba: Uint8Array, width: number, height: number): Uint8Ar
   // Run Run-Keyed BT4 + True-Pareto + 1D-DP Block-Split + Homotopy Escape Zopfli++ WASM SIMD128 Optimal DEFLATE!
   const c = refined[0].cand;
   const isLarge = c.raw.length > 2000000;
+  const isRgbLarge = isLarge && c.bpp === 3;
   const opt = optimalZlib(c.raw, {
-    chainLimit: isLarge ? 8 : 16,
-    chain4Limit: isLarge ? 44 : 112,
-    globalIters: isLarge ? 2 : 3,
-    blockIters: isLarge ? 5 : 7,
-    maxBlocks: isLarge ? 38 : 44,
+    chainLimit: isLarge ? (isRgbLarge ? 9 : 8) : 14,
+    chain4Limit: isLarge ? (isRgbLarge ? 48 : 40) : 88,
+    globalIters: isLarge ? (isRgbLarge ? 3 : 2) : 3,
+    blockIters: isLarge ? (isRgbLarge ? 6 : 5) : 6,
+    maxBlocks: isLarge ? (isRgbLarge ? 40 : 36) : 42,
     fastBpp: c.bpp,
     rowStride: width * c.bpp + 1,
   });
