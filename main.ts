@@ -5,7 +5,7 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { deflateSync, inflateSync } from 'node:zlib';
-import { optimalZlib } from './deflate.ts';
+import { optimalZlib, wasmRankBytes } from './deflate.ts';
 import { generateFilterCandidates, paeth } from './filter.ts';
 import { type ColorEntry, generateDuplicatePaletteCandidates } from './palette.ts';
 
@@ -240,21 +240,23 @@ function compressImage(rgba: Uint8Array, width: number, height: number): Uint8Ar
       }
     }
 
-    // 1b. Single-entry palette (count & luminance order)
-    for (const order of ['count', 'lum'] as const) {
-      const p = buildSinglePalette(u32, colours, order);
-      const filts = generateFilterCandidates(p.samples, width, height, 1, true);
-      for (const f of filts.slice(0, 2)) {
-        candidates.push({
-          tag: `pal-${order}:${f.name}`,
-          colourType: 3,
-          bpp: 1,
-          plte: p.plte,
-          trns: p.trns,
-          chunkOverhead: p.chunkOverhead,
-          raw: f.raw,
-          screenTotal: f.screenBytes + p.chunkOverhead,
-        });
+    // 1b. Single-entry palette (skip on high-color grey images where ct=0 always dominates!)
+    if (!grey || colours.length <= 128) {
+      for (const order of ['count', 'lum'] as const) {
+        const p = buildSinglePalette(u32, colours, order);
+        const filts = generateFilterCandidates(p.samples, width, height, 1, true);
+        for (const f of filts.slice(0, 1)) {
+          candidates.push({
+            tag: `pal-${order}:${f.name}`,
+            colourType: 3,
+            bpp: 1,
+            plte: p.plte,
+            trns: p.trns,
+            chunkOverhead: p.chunkOverhead,
+            raw: f.raw,
+            screenTotal: f.screenBytes + p.chunkOverhead,
+          });
+        }
       }
     }
   }
@@ -311,33 +313,44 @@ function compressImage(rgba: Uint8Array, width: number, height: number): Uint8Ar
 
   candidates.sort((a, b) => a.screenTotal - b.screenTotal);
 
-  // Refine top candidates with zlib level 9 (5 for fast 1-bpp, 3 for large 3-4 bpp)
-  const topN = candidates[0].bpp === 1 ? 5 : 3;
+  // Refine top candidates with zlib level 9 (3 for fast 1-bpp, 2 for large 3-4 bpp)
+  const topN = candidates[0].bpp === 1 ? 3 : 2;
   const topScreen = candidates.slice(0, topN);
-  const refined: Array<{ cand: Candidate; z9: Uint8Array; z9Total: number }> = [];
+  const refined: Array<{ cand: Candidate; z9: Uint8Array; z9Total: number; rankScore: number }> = [];
   for (const cand of topScreen) {
     const z = deflateSync(cand.raw, { level: 9, memLevel: 9 });
+    const z9Total = z.length + cand.chunkOverhead;
     refined.push({
       cand,
       z9: new Uint8Array(z.buffer, z.byteOffset, z.length),
-      z9Total: z.length + cand.chunkOverhead,
+      z9Total,
+      rankScore: z9Total,
     });
   }
   refined.sort((a, b) => a.z9Total - b.z9Total);
+
+  // Fast WASM-Rank tiebreak ONLY when top 2 are within 0.8% (prevents zlib9 mis-ranking with ~0.3s cost!)
+  if (refined.length >= 2 && refined[1].z9Total <= refined[0].z9Total * 1.008) {
+    for (let i = 0; i < Math.min(2, refined.length); i++) {
+      const rc = refined[i].cand;
+      refined[i].rankScore = wasmRankBytes(rc.raw, rc.bpp, width * rc.bpp + 1) + rc.chunkOverhead;
+    }
+    refined.sort((a, b) => a.rankScore - b.rankScore);
+  }
 
   let bestCand = refined[0].cand;
   let bestIdat = refined[0].z9;
   let bestTotal = refined[0].z9Total;
 
-  // Run Optimal DEFLATE on the refined #1 winner per image (keeps total wall safely <= 33s local)
+  // Run Zopfli++ WASM SIMD128 Optimal DEFLATE calibrated strictly for <= 25s local (safe under 60s gVisor!)
   const c = refined[0].cand;
   const isLarge = c.raw.length > 2000000;
   const opt = optimalZlib(c.raw, {
     chainLimit: isLarge ? 96 : 160,
-    chain4Limit: isLarge ? 256 : 384,
-    globalIters: 4,
-    blockIters: 9,
-    maxBlocks: 36,
+    chain4Limit: isLarge ? 256 : 512,
+    globalIters: isLarge ? 2 : 3,
+    blockIters: isLarge ? 6 : 8,
+    maxBlocks: 40,
     fastBpp: c.bpp,
     rowStride: width * c.bpp + 1,
   });

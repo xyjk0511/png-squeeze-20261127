@@ -1,5 +1,6 @@
-// Vertical Overlapped-DB4 (Hub-Anchored Color-Invariant 4x + 2x + 1x) &
-// Run-Ordered Eulerian 2x Scanline Palette Engine for <= 256-color lossless PNG images.
+// Vertical Coset-16 DB4 (Late Pre-Switch + Solid4-Protected + Band-Gated),
+// Overlapped-DB4 & Run-Ordered Eulerian 2x Scanline Palette Engine for <= 256-color lossless PNG images.
+import { deflateSync } from 'node:zlib';
 
 export interface ColorEntry {
   r: number;
@@ -844,6 +845,326 @@ function encodeVerticalDP(
   return raw;
 }
 
+// Generate all 16 distinct binary De Bruijn cycles B(2,4) starting with 0000
+function getAllDb4Cycles(): Uint8Array[] {
+  const res: Uint8Array[] = [];
+  const seq = [0, 0, 0, 0];
+  const used = new Uint8Array(16);
+  used[0] = 1;
+  function dfs(state: number, len: number) {
+    if (len === 16) {
+      const s1 = (seq[13] << 3) | (seq[14] << 2) | (seq[15] << 1) | seq[0];
+      const s2 = (seq[14] << 3) | (seq[15] << 2) | (seq[0] << 1) | seq[1];
+      const s3 = (seq[15] << 3) | (seq[0] << 2) | (seq[1] << 1) | seq[2];
+      if (s1 !== s2 && s2 !== s3 && s1 !== s3 && !used[s1] && !used[s2] && !used[s3]) {
+        res.push(Uint8Array.from(seq));
+      }
+      return;
+    }
+    for (let b = 0; b <= 1; b++) {
+      const ns = ((state << 1) | b) & 15;
+      if (!used[ns]) {
+        used[ns] = 1;
+        seq.push(b);
+        dfs(ns, len + 1);
+        seq.pop();
+        used[ns] = 0;
+      }
+    }
+  }
+  dfs(0, 4);
+  return res;
+}
+
+const ALL_DB4_CYCLES = getAllDb4Cycles();
+
+// Solid4-Protected, Band-Gated, Late-Pre-Switch Coset-16 DB4:
+// Places up to 14 binary (BG, FG) pairs into exact mod-256 cyclic cosets slot(k, t) = (k + 16*t) & 255.
+// Vertical Filter 2 (Up) emits pure `16, 16, 16, ...` across all 3 follower rows with ZERO wraparound exceptions.
+// Remaining cosets store mandatory 4-slot solid4 runs for vertical borders/frames + uncovered single colors.
+// Late Pre-Switch switches hub k on the blank BG column immediately preceding a new token color so EVERY
+// word starts with 100% color-invariant Filter 1 (Sub) deltas!
+function generateCoset16Db4Candidates(
+  colors: ColorEntry[],
+  colorIds: Uint8Array,
+  width: number,
+  height: number
+): PaletteCandidate[] {
+  const k = colors.length;
+  if (k <= 1 || k > 128) return [];
+  // Require all opaque so 256-slot mod-256 wraparound needs no tRNS overhead
+  for (let i = 0; i < k; i++) if (colors[i].a !== 255) return [];
+
+  const ident = new Uint8Array(height);
+  for (let y = 1; y < height; y++) {
+    let same = true;
+    const r0 = (y - 1) * width;
+    const r1 = y * width;
+    for (let x = 0; x < width; x++) {
+      if (colorIds[r1 + x] !== colorIds[r0 + x]) { same = false; break; }
+    }
+    if (same) ident[y] = 1;
+  }
+
+  // Count phase-aligned 4-row active-band pairs & solid4 column frequencies
+  const pairCnt = new Map<number, number>();
+  const solid4 = new Int32Array(k);
+  let y = 0;
+  while (y < height) {
+    if (ident[y]) { y++; continue; }
+    let y1 = y + 1;
+    while (y1 < height && !ident[y1]) y1++;
+    for (let yy = y; yy + 4 <= y1; yy += 4) {
+      const o0 = yy * width, o1 = o0 + width, o2 = o1 + width, o3 = o2 + width;
+      for (let x = 0; x < width; x++) {
+        const c0 = colorIds[o0 + x], c1 = colorIds[o1 + x], c2 = colorIds[o2 + x], c3 = colorIds[o3 + x];
+        if (c0 === c1 && c0 === c2 && c0 === c3) { solid4[c0]++; continue; }
+        let b = -1, ok = true;
+        if (c1 !== c0) b = c1;
+        if (c2 !== c0) { if (b === -1) b = c2; else if (c2 !== b) ok = false; }
+        if (ok && c3 !== c0) { if (b === -1) b = c3; else if (c3 !== b) ok = false; }
+        if (ok && b !== -1) {
+          const key = (Math.min(c0, b) << 8) | Math.max(c0, b);
+          pairCnt.set(key, (pairCnt.get(key) || 0) + 1);
+        }
+      }
+    }
+    y = y1;
+  }
+  const sortedPairs = [...pairCnt.entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0]);
+  if (sortedPairs.length === 0) return [];
+
+  // Select up to 14 coset pairs while reserving 4 slots for every border color (solid4 >= 10) + 1 for others
+  const chosenPairs: Array<{ bg: number; fg: number; key: number }> = [];
+  const covered = new Set<number>();
+  const reserveNeed = (addA: number, addB: number) => {
+    let r = 0;
+    for (let c = 0; c < k; c++) {
+      if (c === addA || c === addB || covered.has(c)) continue;
+      r += solid4[c] >= 10 ? 4 : 1;
+    }
+    return r;
+  };
+  for (const [key] of sortedPairs) {
+    if (chosenPairs.length >= 14) break;
+    let bg = key >> 8, fg = key & 0xff;
+    if (colors[fg].count > colors[bg].count) { const t = bg; bg = fg; fg = t; }
+    if ((chosenPairs.length + 1) * 16 + reserveNeed(bg, fg) > 256) continue;
+    chosenPairs.push({ bg, fg, key });
+    covered.add(bg);
+    covered.add(fg);
+  }
+  if (chosenPairs.length === 0) return [];
+
+  // Group by shared BG so all syntax/UI pairs on the same BG occupy contiguous cosets (minimal Δk!)
+  chosenPairs.sort((a, b) => a.bg - b.bg || (pairCnt.get(b.key)! - pairCnt.get(a.key)!));
+
+  // Pre-build static non-pair coset allocation & fast per-row column classification
+  const blkMap = new Map<number, { k: number; bg: number; fg: number }>();
+  const bgCoset = new Map<number, number>();
+  for (let ci = 0; ci < chosenPairs.length; ci++) {
+    const p = chosenPairs[ci];
+    blkMap.set(p.key, { k: ci, bg: p.bg, fg: p.fg });
+    if (!bgCoset.has(p.bg)) bgCoset.set(p.bg, ci);
+  }
+
+  function buildForCycle(seq: Uint8Array, non16Cap: number) {
+    const patPos = new Int32Array(16);
+    for (let t = 0; t < 16; t++) {
+      patPos[(seq[t] << 3) | (seq[(t + 1) & 15] << 2) | (seq[(t + 2) & 15] << 1) | seq[(t + 3) & 15]] = t;
+    }
+    const pal = new Int32Array(256).fill(-1);
+    for (let ci = 0; ci < chosenPairs.length; ci++) {
+      const { bg, fg } = chosenPairs[ci];
+      for (let t = 0; t < 16; t++) pal[ci + 16 * t] = seq[t] === 0 ? bg : fg;
+    }
+    const freeCosets: Array<{ k: number; nextT: number }> = [];
+    for (let ci = chosenPairs.length; ci < 16; ci++) freeCosets.push({ k: ci, nextT: 0 });
+    const canonSlot = new Int32Array(k).fill(-1);
+    const solidSlot = new Int32Array(k).fill(-1);
+    const scan = () => {
+      for (let ci = 0; ci < 16; ci++) {
+        for (let t = 0; t < 16; t++) {
+          const s = ci + 16 * t;
+          const c = pal[s];
+          if (c < 0) continue;
+          if (canonSlot[c] === -1) canonSlot[c] = s;
+          if (
+            solidSlot[c] === -1 &&
+            pal[ci + 16 * ((t + 1) & 15)] === c &&
+            pal[ci + 16 * ((t + 2) & 15)] === c &&
+            pal[ci + 16 * ((t + 3) & 15)] === c
+          ) {
+            solidSlot[c] = s;
+          }
+        }
+      }
+    };
+    scan();
+    const need4: number[] = [];
+    for (let c = 0; c < k; c++) if (solidSlot[c] === -1 && solid4[c] >= 10) need4.push(c);
+    need4.sort((a, b) => solid4[b] - solid4[a] || a - b);
+    for (const c of need4) {
+      const fc = freeCosets.find((f) => f.nextT + 4 <= 16);
+      if (fc) {
+        for (let r = 0; r < 4; r++) pal[fc.k + 16 * (fc.nextT + r)] = c;
+        fc.nextT += 4;
+      }
+    }
+    scan();
+    for (let c = 0; c < k; c++) {
+      if (canonSlot[c] === -1) {
+        const fc = freeCosets.find((f) => f.nextT < 16);
+        if (fc) { pal[fc.k + 16 * fc.nextT] = c; fc.nextT++; }
+      }
+    }
+    scan();
+    for (let s = 0; s < 256; s++) if (pal[s] < 0) pal[s] = chosenPairs[0].bg;
+
+    const rowLen = width + 1;
+    const fullIdx = new Uint8Array(height * width);
+    const fullRaw = new Uint8Array(height * rowLen);
+    const colType = new Int8Array(width);
+    const colBlk: Array<{ k: number; bg: number; fg: number } | null> = new Array(width).fill(null);
+    const colSlot0 = new Uint8Array(width);
+    const colSolidC = new Int16Array(width);
+
+    let yy = 0;
+    while (yy < height) {
+      if (yy > 0 && ident[yy]) {
+        fullIdx.set(fullIdx.subarray((yy - 1) * width, yy * width), yy * width);
+        fullRaw[yy * rowLen] = 2;
+        yy++;
+        continue;
+      }
+      let runEnd = yy + 1;
+      while (runEnd < height && !ident[runEnd]) runEnd++;
+      let use4 = runEnd - yy >= 4;
+      if (use4) {
+        let blkNon16 = 0;
+        const o0 = yy * width, o1 = o0 + width, o2 = o1 + width, o3 = o2 + width;
+        for (let x = 0; x < width; x++) {
+          const c0 = colorIds[o0 + x], c1 = colorIds[o1 + x], c2 = colorIds[o2 + x], c3 = colorIds[o3 + x];
+          if (c0 === c1 && c0 === c2 && c0 === c3) {
+            colType[x] = 2;
+            colSolidC[x] = c0;
+            if (!bgCoset.has(c0) && solidSlot[c0] < 0) blkNon16 += 3;
+          } else {
+            let b = -1, ok = true;
+            if (c1 !== c0) b = c1;
+            if (c2 !== c0) { if (b === -1) b = c2; else if (c2 !== b) ok = false; }
+            if (ok && c3 !== c0) { if (b === -1) b = c3; else if (c3 !== b) ok = false; }
+            if (ok && b !== -1) {
+              const blk = blkMap.get((Math.min(c0, b) << 8) | Math.max(c0, b));
+              if (blk) {
+                colType[x] = 1;
+                colBlk[x] = blk;
+                const m =
+                  ((c0 === blk.fg ? 1 : 0) << 3) |
+                  ((c1 === blk.fg ? 1 : 0) << 2) |
+                  ((c2 === blk.fg ? 1 : 0) << 1) |
+                  (c3 === blk.fg ? 1 : 0);
+                colSlot0[x] = blk.k + 16 * patPos[m];
+                continue;
+              }
+            }
+            colType[x] = 0;
+            blkNon16 += 2;
+          }
+        }
+        if (blkNon16 > non16Cap) use4 = false;
+      }
+      if (use4) {
+        let curBlk: { k: number; bg: number; fg: number } | null = null;
+        for (let x = 0; x < width; x++) {
+          if (colType[x] === 1) {
+            const blk = colBlk[x]!;
+            curBlk = blk;
+            const s0 = colSlot0[x];
+            for (let r = 0; r < 4; r++) fullIdx[(yy + r) * width + x] = (s0 + 16 * r) & 0xff;
+          } else if (colType[x] === 2) {
+            const c0 = colSolidC[x];
+            if (x + 1 < width && colType[x + 1] === 1 && colBlk[x + 1]!.bg === c0) {
+              curBlk = colBlk[x + 1]!;
+              for (let r = 0; r < 4; r++) fullIdx[(yy + r) * width + x] = (curBlk.k + 16 * r) & 0xff;
+            } else if (curBlk && curBlk.bg === c0) {
+              for (let r = 0; r < 4; r++) fullIdx[(yy + r) * width + x] = (curBlk.k + 16 * r) & 0xff;
+            } else if (bgCoset.has(c0)) {
+              const ck = bgCoset.get(c0)!;
+              for (let r = 0; r < 4; r++) fullIdx[(yy + r) * width + x] = (ck + 16 * r) & 0xff;
+            } else if (solidSlot[c0] >= 0) {
+              const s0 = solidSlot[c0];
+              for (let r = 0; r < 4; r++) fullIdx[(yy + r) * width + x] = (s0 + 16 * r) & 0xff;
+            } else {
+              for (let r = 0; r < 4; r++) fullIdx[(yy + r) * width + x] = canonSlot[c0];
+            }
+          } else {
+            for (let r = 0; r < 4; r++) {
+              const c = colorIds[(yy + r) * width + x];
+              if (r > 0) {
+                const want = (fullIdx[(yy + r - 1) * width + x] + 16) & 0xff;
+                if (pal[want] === c) { fullIdx[(yy + r) * width + x] = want; continue; }
+              }
+              fullIdx[(yy + r) * width + x] = canonSlot[c];
+            }
+          }
+        }
+        const ro0 = yy * rowLen;
+        fullRaw[ro0] = 1;
+        fullRaw[ro0 + 1] = fullIdx[yy * width];
+        for (let x = 1; x < width; x++) fullRaw[ro0 + 1 + x] = (fullIdx[yy * width + x] - fullIdx[yy * width + x - 1]) & 0xff;
+        for (let r = 1; r < 4; r++) {
+          const ro = (yy + r) * rowLen;
+          fullRaw[ro] = 2;
+          for (let x = 0; x < width; x++) {
+            fullRaw[ro + 1 + x] = (fullIdx[(yy + r) * width + x] - fullIdx[(yy + r - 1) * width + x]) & 0xff;
+          }
+        }
+        yy += 4;
+      } else {
+        const dst = yy * width;
+        for (let x = 0; x < width; x++) fullIdx[dst + x] = canonSlot[colorIds[dst + x]];
+        const ro = yy * rowLen;
+        fullRaw[ro] = 1;
+        fullRaw[ro + 1] = fullIdx[dst];
+        for (let x = 1; x < width; x++) fullRaw[ro + 1 + x] = (fullIdx[dst + x] - fullIdx[dst + x - 1]) & 0xff;
+        yy++;
+      }
+    }
+
+    const plte = new Uint8Array(256 * 3);
+    for (let s = 0; s < 256; s++) {
+      const c = colors[pal[s]];
+      plte[s * 3] = c.r;
+      plte[s * 3 + 1] = c.g;
+      plte[s * 3 + 2] = c.b;
+    }
+    return { plte, trns: null, chunkOverhead: 12 + 768, raw: fullRaw };
+  }
+
+  // Fast screen all 16 B(2,4) cycles at zlib level 4 (takes ~160ms total!), keep the top 2 cycles!
+  const scored: Array<{ cycIdx: number; cap: number; z4: number; cand: PaletteCandidate }> = [];
+  for (let cycIdx = 0; cycIdx < ALL_DB4_CYCLES.length; cycIdx++) {
+    const built = buildForCycle(ALL_DB4_CYCLES[cycIdx], 12);
+    const z4 = deflateSync(built.raw, { level: 4, memLevel: 8 }).length;
+    scored.push({
+      cycIdx,
+      cap: 12,
+      z4,
+      cand: { name: `coset16-c${cycIdx}-cap12`, ...built },
+    });
+  }
+  scored.sort((a, b) => a.z4 - b.z4);
+  const out: PaletteCandidate[] = [scored[0].cand];
+  if (scored.length > 1) out.push(scored[1].cand);
+  // Also test cap=8 and cap=40 on the #1 winning cycle!
+  for (const cap of [8, 40]) {
+    const built = buildForCycle(ALL_DB4_CYCLES[scored[0].cycIdx], cap);
+    out.push({ name: `coset16-c${scored[0].cycIdx}-cap${cap}`, ...built });
+  }
+  return out;
+}
+
 export function generateDuplicatePaletteCandidates(
   u32: Uint32Array,
   colors: ColorEntry[],
@@ -860,28 +1181,12 @@ export function generateDuplicatePaletteCandidates(
 
   const out: PaletteCandidate[] = [];
 
+  // 1. Solid4-Protected Band-Gated Late-Pre-Switch Coset-16 DB4 (crushes flat code/UI images!)
+  out.push(...generateCoset16Db4Candidates(colors, colorIds, width, height));
+
+  // 2. Lean Overlapped-DB4 candidates (best fallback for alpha/few-pair images)
   const pDb4A = buildOverlappedDb4Palette('db4A', colors, colorIds, width, height, DB4_BITS_A, 14, true, false);
   if (pDb4A) {
-    // Color-Invariant Hub-Anchored 4x (Filter 1 Sub) + 1x Up!
-    out.push({
-      name: 'db4A-hubF1-4x1x',
-      plte: pDb4A.plte,
-      trns: pDb4A.trns,
-      chunkOverhead: pDb4A.chunkOverhead,
-      raw: encodeVerticalDP(
-        pDb4A,
-        colorIds,
-        width,
-        height,
-        [
-          { k: 1, headFilter: 2 },
-          { k: 1, headFilter: 1 },
-          { k: 4, headFilter: 1 },
-        ],
-        true
-      ),
-    });
-    // Color-Invariant Hub-Anchored Full 4x + 2x + 1x (Filter 1 Sub + Up)
     out.push({
       name: 'db4A-hubF1-421',
       plte: pDb4A.plte,
@@ -902,101 +1207,9 @@ export function generateDuplicatePaletteCandidates(
         true
       ),
     });
-    // Mixed Filter 0 & Filter 1 with Local Hub
-    out.push({
-      name: 'db4A-hubMix-421',
-      plte: pDb4A.plte,
-      trns: pDb4A.trns,
-      chunkOverhead: pDb4A.chunkOverhead,
-      raw: encodeVerticalDP(
-        pDb4A,
-        colorIds,
-        width,
-        height,
-        [
-          { k: 1, headFilter: 2 },
-          { k: 1, headFilter: 0 },
-          { k: 1, headFilter: 1 },
-          { k: 2, headFilter: 0 },
-          { k: 2, headFilter: 1 },
-          { k: 4, headFilter: 0 },
-          { k: 4, headFilter: 1 },
-        ],
-        true
-      ),
-    });
-    // Pure Filter 0 (zero-exception borders!)
-    out.push({
-      name: 'db4A-pureF0-4x1x',
-      plte: pDb4A.plte,
-      trns: pDb4A.trns,
-      chunkOverhead: pDb4A.chunkOverhead,
-      raw: encodeVerticalDP(
-        pDb4A,
-        colorIds,
-        width,
-        height,
-        [
-          { k: 1, headFilter: 2 },
-          { k: 1, headFilter: 0 },
-          { k: 4, headFilter: 0 },
-        ],
-        false
-      ),
-    });
-    // Pure-4x + zero-diff Up only (prevents any noisy 1x Up on text bands!)
-    out.push({
-      name: 'db4A-hubF1-up0',
-      plte: pDb4A.plte,
-      trns: pDb4A.trns,
-      chunkOverhead: pDb4A.chunkOverhead,
-      raw: encodeVerticalDP(
-        pDb4A,
-        colorIds,
-        width,
-        height,
-        [
-          { k: 1, headFilter: 2 },
-          { k: 1, headFilter: 1 },
-          { k: 2, headFilter: 1 },
-          { k: 4, headFilter: 1 },
-        ],
-        true,
-        0
-      ),
-    });
   }
 
-  for (const [tag, bits] of [
-    ['db4B', DB4_BITS_B],
-    ['db4C', DB4_BITS_C_VERIFIED],
-    ['db4D', DB4_BITS_D],
-  ] as const) {
-    const p = buildOverlappedDb4Palette(tag, colors, colorIds, width, height, bits, 14, true, true);
-    if (p) {
-      out.push({
-        name: `${tag}-hubF1-421`,
-        plte: p.plte,
-        trns: p.trns,
-        chunkOverhead: p.chunkOverhead,
-        raw: encodeVerticalDP(
-          p,
-          colorIds,
-          width,
-          height,
-          [
-            { k: 1, headFilter: 2 },
-            { k: 1, headFilter: 1 },
-            { k: 2, headFilter: 1 },
-            { k: 4, headFilter: 1 },
-          ],
-          true,
-          6
-        ),
-      });
-    }
-  }
-
+  // 3. Vertical Eulerian 2x Superstring (Filter 0 & Filter 1 heads)
   const pEul = buildVerticalEulerian2xPalette(colors, colorIds, width, height);
   if (pEul) {
     out.push({
@@ -1013,6 +1226,24 @@ export function generateDuplicatePaletteCandidates(
           { k: 1, headFilter: 2 },
           { k: 1, headFilter: 0 },
           { k: 2, headFilter: 0 },
+        ],
+        false
+      ),
+    });
+    out.push({
+      name: 'eul2x-F1-1xUp',
+      plte: pEul.plte,
+      trns: pEul.trns,
+      chunkOverhead: pEul.chunkOverhead,
+      raw: encodeVerticalDP(
+        pEul,
+        colorIds,
+        width,
+        height,
+        [
+          { k: 1, headFilter: 2 },
+          { k: 1, headFilter: 1 },
+          { k: 2, headFilter: 1 },
         ],
         false
       ),

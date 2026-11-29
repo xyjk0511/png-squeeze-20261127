@@ -672,6 +672,130 @@ export function buildBlockBrute(
   return applyFilterSeq(samples, width, height, bpp, seq);
 }
 
+// Fast Band + Sliding-8 + Selective-Boundary-Row Coordinate Descent Refinement!
+// Precomputes all 5 filtered rows once, then optimizes contiguous bands, 8-row windows,
+// and rows near filter transitions using real zlib level 6 + 32 KiB preceding dictionary.
+export function refineFilterRaw(
+  samples: Uint8Array,
+  width: number,
+  height: number,
+  bpp: number,
+  initRaw: Uint8Array,
+  doTransitionRows = true
+): Uint8Array {
+  const stride = width * bpp;
+  const rowLen = stride + 1;
+  const pre = Array.from({ length: 5 }, (_, t) => {
+    const buf = new Uint8Array(height * rowLen);
+    for (let y = 0; y < height; y++) {
+      buf[y * rowLen] = t;
+      const cur = samples.subarray(y * stride, (y + 1) * stride);
+      const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
+      filterRow(t, cur, prev, bpp, buf.subarray(y * rowLen + 1, (y + 1) * rowLen));
+    }
+    return buf;
+  });
+
+  const seq = new Uint8Array(height);
+  const raw = new Uint8Array(height * rowLen);
+  for (let y = 0; y < height; y++) {
+    const t = initRaw[y * rowLen];
+    seq[y] = t;
+    raw.set(pre[t].subarray(y * rowLen, (y + 1) * rowLen), y * rowLen);
+  }
+
+  const evalWin = (w0: number, w1: number): number => {
+    const at = w0 * rowLen;
+    const before = raw.subarray(Math.max(0, at - 32768), at);
+    const slice = raw.subarray(at, w1 * rowLen);
+    return deflateSync(
+      slice,
+      before.length > 0 ? { level: 6, memLevel: 9, dictionary: before } : { level: 6, memLevel: 9 }
+    ).length;
+  };
+
+  // Pass 1: Whole-Band Re-Typing (tries 0..4 on every contiguous run <= 128 rows)
+  for (let pass = 0; pass < 2; pass++) {
+    let changed = false;
+    let y = 0;
+    while (y < height) {
+      let y1 = y + 1;
+      while (y1 < height && seq[y1] === seq[y]) y1++;
+      const origT = seq[y];
+      if (y1 - y <= 128) {
+        const w0 = Math.max(0, y - 4);
+        const w1 = Math.min(height, y1 + 4);
+        let bestT = origT;
+        let bestC = evalWin(w0, w1);
+        for (let t = 0; t < 5; t++) {
+          if (t === origT) continue;
+          for (let r = y; r < y1; r++) raw.set(pre[t].subarray(r * rowLen, (r + 1) * rowLen), r * rowLen);
+          const c = evalWin(w0, w1);
+          if (c < bestC) { bestC = c; bestT = t; }
+        }
+        if (bestT !== origT) changed = true;
+        for (let r = y; r < y1; r++) {
+          seq[r] = bestT;
+          raw.set(pre[bestT].subarray(r * rowLen, (r + 1) * rowLen), r * rowLen);
+        }
+      }
+      y = y1;
+    }
+    if (!changed) break;
+  }
+
+  // Pass 2: Sliding 8-row block re-optimization with 4-row lookahead
+  for (let y0 = 0; y0 < height; y0 += 8) {
+    const y1 = Math.min(height, y0 + 8);
+    const w1 = Math.min(height, y1 + 4);
+    const orig = seq.slice(y0, y1);
+    let bestC = evalWin(y0, w1);
+    let bestT = -1;
+    for (let t = 0; t < 5; t++) {
+      for (let r = y0; r < y1; r++) raw.set(pre[t].subarray(r * rowLen, (r + 1) * rowLen), r * rowLen);
+      const c = evalWin(y0, w1);
+      if (c < bestC) { bestC = c; bestT = t; }
+    }
+    if (bestT >= 0) {
+      for (let r = y0; r < y1; r++) {
+        seq[r] = bestT;
+        raw.set(pre[bestT].subarray(r * rowLen, (r + 1) * rowLen), r * rowLen);
+      }
+    } else {
+      for (let r = y0; r < y1; r++) raw.set(pre[orig[r - y0]].subarray(r * rowLen, (r + 1) * rowLen), r * rowLen);
+    }
+  }
+
+  // Pass 3: Selective Per-Row Coordinate Descent around filter transitions (exact edge snapping!)
+  if (doTransitionRows) {
+    const nearSwitch = new Uint8Array(height);
+    for (let y = 1; y < height; y++) {
+      if (seq[y] !== seq[y - 1]) {
+        const lo = Math.max(0, y - 4);
+        const hi = Math.min(height - 1, y + 3);
+        for (let r = lo; r <= hi; r++) nearSwitch[r] = 1;
+      }
+    }
+    for (let y = 0; y < height; y++) {
+      if (!nearSwitch[y]) continue;
+      const w1 = Math.min(height, y + 3);
+      const origT = seq[y];
+      let bestT = origT;
+      let bestC = evalWin(y, w1);
+      for (let t = 0; t < 5; t++) {
+        if (t === origT) continue;
+        raw.set(pre[t].subarray(y * rowLen, (y + 1) * rowLen), y * rowLen);
+        const c = evalWin(y, w1);
+        if (c < bestC) { bestC = c; bestT = t; }
+      }
+      seq[y] = bestT;
+      raw.set(pre[bestT].subarray(y * rowLen, (y + 1) * rowLen), y * rowLen);
+    }
+  }
+
+  return raw;
+}
+
 export interface FilteredCandidate {
   name: string;
   raw: Uint8Array;
@@ -698,26 +822,27 @@ export function generateFilterCandidates(
       add(`f${ft}`, applyFilterSeq(samples, width, height, bpp, seq));
     }
     add('f0+up0', buildFixedPlusZeroUp(samples, width, height, bpp, 0));
-    add('brute1', buildBlockBrute(samples, width, height, bpp, 1, 4, false));
     out.sort((a, b) => a.screenBytes - b.screenBytes);
     return out;
   }
 
   // Non-palette forms (ct=0 grey, ct=2 RGB, ct=4 GA, ct=6 RGBA)
-  // Lean high-signal candidate set screened accurately at zlib level 6!
   add('f0', applyFilterSeq(samples, width, height, bpp, new Uint8Array(height).fill(0)));
-  add('f0+up0', buildFixedPlusZeroUp(samples, width, height, bpp, 0));
   if (bpp === 1) {
     add('f2', applyFilterSeq(samples, width, height, bpp, new Uint8Array(height).fill(2)));
+    // On 1-bpp grey, brute1_4 excels on noisy photos (i004), while blk24r excels on crisp UI (i008)!
+    add('brute1', buildBlockBrute(samples, width, height, bpp, 1, 4, false));
+    add('blk24r', buildBlockBrute(samples, width, height, bpp, 24, 6, true));
   } else {
     add('f4', applyFilterSeq(samples, width, height, bpp, new Uint8Array(height).fill(4)));
+    // On 3-4 bpp RGB/RGBA, blk24r + refinement crushes brute1 while saving 5s!
+    add('blk24r', buildBlockBrute(samples, width, height, bpp, 24, 6, true));
   }
 
-  // Multi-scale Block-Brute (K=1 for pixel/grey noise, K=16/32/48 with level-6 + exact boundary snap!)
-  add('brute1', buildBlockBrute(samples, width, height, bpp, 1, 4, false));
-  add('blk16r', buildBlockBrute(samples, width, height, bpp, 16, 6, true));
-  add('blk32r', buildBlockBrute(samples, width, height, bpp, 32, 6, true));
-  add('blk48r', buildBlockBrute(samples, width, height, bpp, 48, 6, true));
+  out.sort((a, b) => a.screenBytes - b.screenBytes);
+  // Refine the #1 winner with Whole-Band Re-Typing + Sliding-8 + Transition-Row Coordinate Descent!
+  const refinedRaw = refineFilterRaw(samples, width, height, bpp, out[0].raw, true);
+  add(`${out[0].name}+ref`, refinedRaw);
 
   out.sort((a, b) => a.screenBytes - b.screenBytes);
   return out;

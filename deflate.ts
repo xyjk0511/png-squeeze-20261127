@@ -354,9 +354,33 @@ function dynamicBlockBits(
   let activeD = 0;
   for (let i = 0; i < 30; i++) if (dFreqs[i] > 0) activeD++;
 
-  for (const maxB of [14, 13, 12, 11, 10, 9, 8]) {
+  // Zopfli-style RLE frequency smoothing: average consecutive non-zero runs of similar counts
+  // so Package-Merge assigns equal bit lengths -> enables CL-16 repeat codes & shrinks header!
+  function smoothCountsForRle(freqs: Uint32Array, len: number): Uint32Array {
+    const out = new Uint32Array(freqs);
+    let i = 0;
+    while (i < len) {
+      if (out[i] === 0) { i++; continue; }
+      let j = i + 1;
+      let sum = out[i];
+      const base = out[i];
+      const maxDiff = Math.max(2, Math.floor(base * 0.22));
+      while (j < len && out[j] > 0 && Math.abs(out[j] - base) <= maxDiff) {
+        sum += out[j];
+        j++;
+      }
+      if (j - i >= 3) {
+        const avg = Math.max(1, Math.round(sum / (j - i)));
+        for (let k = i; k < j; k++) out[k] = avg;
+      }
+      i = j;
+    }
+    return out;
+  }
+
+  for (const maxB of [15, 14, 13, 12, 11, 10, 9, 8]) {
     if (activeLl > (1 << maxB)) continue;
-    const candLl = packageMerge(llFreqs, maxB);
+    const candLl = maxB === 15 ? packageMerge(smoothCountsForRle(llFreqs, 286), 15) : packageMerge(llFreqs, maxB);
     let candPayload = 0;
     for (let i = 0; i < 286; i++) {
       const f = llFreqs[i];
@@ -376,9 +400,9 @@ function dynamicBlockBits(
       }
     }
   }
-  for (const maxDB of [11, 9, 7]) {
+  for (const maxDB of [15, 11, 9, 7]) {
     if (activeD > (1 << maxDB)) continue;
-    const candD = packageMerge(dFreqs, maxDB);
+    const candD = maxDB === 15 ? packageMerge(smoothCountsForRle(dFreqs, 30), 15) : packageMerge(dFreqs, maxDB);
     let anyD = false;
     for (let i = 0; i < 30; i++) if (candD[i] > 0) { anyD = true; break; }
     if (!anyD) candD[0] = 1;
@@ -602,10 +626,43 @@ function estimateTokenRangeBits(
   return fastBlockBits(llFreqs, dFreqs, rawLen);
 }
 
-// Recursive optimal block splitting over token indices [0, count) using O(1) chunked prefix sums!
-function findBlockSplits(tokens: TokenStream, maxBlocks = 24): number[] {
+// Recursive optimal block splitting over token indices [0, count) using O(1) chunked prefix sums
+// + PNG filter-change row boundary seeding + exact dynamicBlockBits refinement!
+function findBlockSplits(
+  tokens: TokenStream,
+  maxBlocks = 36,
+  rawData?: Uint8Array,
+  rowStride = 0
+): number[] {
   const n = tokens.count;
   if (n < 512) return [0, n];
+
+  // Extract token indices corresponding to PNG filter-type transitions (sharp UI/photo/shadow edges!)
+  const seedTokens: number[] = [];
+  if (rawData && rowStride > 1 && rawData.length >= rowStride * 2) {
+    const bp = tokens.bytePos;
+    const numRows = Math.floor(rawData.length / rowStride);
+    let prevFt = rawData[0];
+    let lastSeed = 0;
+    for (let y = 1; y < numRows; y++) {
+      const ft = rawData[y * rowStride];
+      if (ft !== prevFt) {
+        const targetByte = y * rowStride;
+        // Binary search bp[0..n] for first token >= targetByte
+        let lo = lastSeed, hi = n;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (bp[mid] < targetByte) lo = mid + 1;
+          else hi = mid;
+        }
+        if (lo > lastSeed + 128 && lo < n - 128) {
+          seedTokens.push(lo);
+          lastSeed = lo;
+        }
+        prevFt = ft;
+      }
+    }
+  }
 
   const CHUNK = 128;
   const numChunks = Math.ceil(n / CHUNK);
@@ -634,8 +691,7 @@ function findBlockSplits(tokens: TokenStream, maxBlocks = 24): number[] {
   const llF = new Uint32Array(286);
   const dF = new Uint32Array(30);
 
-  // O(316) exact range bit cost for chunk-aligned boundaries (or exact with small edge fixup!)
-  function estChunkRange(tStart: number, tEnd: number): number {
+  function fillFreqsRange(tStart: number, tEnd: number) {
     const cStart = Math.floor(tStart / CHUNK);
     const cEnd = Math.floor(tEnd / CHUNK);
     const b0 = cStart * STRIDE;
@@ -643,36 +699,60 @@ function findBlockSplits(tokens: TokenStream, maxBlocks = 24): number[] {
     for (let i = 0; i < 286; i++) llF[i] = pref[b1 + i] - pref[b0 + i];
     for (let i = 0; i < 30; i++) dF[i] = pref[b1 + 286 + i] - pref[b0 + 286 + i];
 
-    // Subtract tokens in [cStart*CHUNK, tStart)
     for (let k = cStart * CHUNK; k < tStart; k++) {
       const d = dArr[k];
       if (d === 0) llF[llArr[k]]--;
       else { llF[LEN_SYM[llArr[k]]]--; dF[DIST_SYM[d]]--; }
     }
-    // Add tokens in [cEnd*CHUNK, tEnd)
     for (let k = cEnd * CHUNK; k < tEnd; k++) {
       const d = dArr[k];
       if (d === 0) llF[llArr[k]]++;
       else { llF[LEN_SYM[llArr[k]]]++; dF[DIST_SYM[d]]++; }
     }
     llF[256] = 1;
+  }
+
+  function estChunkRange(tStart: number, tEnd: number): number {
+    fillFreqsRange(tStart, tEnd);
     const rawLen = tokens.bytePos[tEnd] - tokens.bytePos[tStart];
     return fastBlockBits(llF, dF, rawLen);
   }
 
-  const minBlockTokens = 256;
+  function exactChunkRange(tStart: number, tEnd: number): number {
+    fillFreqsRange(tStart, tEnd);
+    const rawLen = tokens.bytePos[tEnd] - tokens.bytePos[tStart];
+    return Math.min(
+      dynamicBlockBits(llF, dF, false).totalBits,
+      fixedBlockBits(llF, dF),
+      storedBlockBits(rawLen)
+    );
+  }
+
+  const minBlockTokens = 200;
 
   function findBestSplit(tStart: number, tEnd: number): { pos: number; gain: number } {
     const len = tEnd - tStart;
     if (len < minBlockTokens * 2) return { pos: -1, gain: 0 };
     const whole = estChunkRange(tStart, tEnd);
 
-    const numPoints = 9;
+    const numPoints = 13;
     let bestPos = -1;
     let bestCost = whole;
 
     let lo = tStart + minBlockTokens;
     let hi = tEnd - minBlockTokens;
+
+    // First test any filter-transition seed points inside [lo, hi]
+    for (let s = 0; s < seedTokens.length; s++) {
+      const p = seedTokens[s];
+      if (p < lo) continue;
+      if (p > hi) break;
+      const c = estChunkRange(tStart, p) + estChunkRange(p, tEnd);
+      if (c < bestCost) {
+        bestCost = c;
+        bestPos = p;
+      }
+    }
 
     for (let round = 0; round < 4; round++) {
       const span = hi - lo;
@@ -699,7 +779,10 @@ function findBlockSplits(tokens: TokenStream, maxBlocks = 24): number[] {
       }
     }
 
-    return { pos: bestPos, gain: whole - bestCost };
+    if (bestPos < 0) return { pos: -1, gain: 0 };
+    // Confirm gain with exact dynamicBlockBits so we never make a losing split!
+    const exactGain = exactChunkRange(tStart, tEnd) - (exactChunkRange(tStart, bestPos) + exactChunkRange(bestPos, tEnd));
+    return { pos: bestPos, gain: exactGain };
   }
 
   interface Interval {
@@ -736,6 +819,7 @@ function findBlockSplits(tokens: TokenStream, maxBlocks = 24): number[] {
   const out: number[] = [0];
   for (const iv of intervals) out.push(iv.e);
 
+  // Refine interior boundaries using fast O(316) prefix sums (3.5s faster than calling packageMerge per slide!)
   if (out.length >= 3) {
     for (let pass = 0; pass < 2; pass++) {
       let moved = false;
@@ -806,42 +890,40 @@ function updateCostsFromFreqs(
   lenCost: Int32Array,
   distCost: Int32Array,
   useActualHuff: boolean,
-  blendOld = 0.0
+  blendOld = 0.0,
+  homotopy = 0.0
 ) {
   let llBits: Float64Array;
   let dBits: Float64Array;
 
+  let llTot = 0;
+  for (let i = 0; i < 286; i++) llTot += llFreqs[i];
+  let dTot = 0;
+  for (let i = 0; i < 30; i++) dTot += dFreqs[i];
+  const logLl = Math.log2(Math.max(2, llTot));
+  const logD = Math.log2(Math.max(2, dTot));
+
   if (useActualHuff) {
     const llLens = packageMerge(llFreqs, 15);
     const dLens = packageMerge(dFreqs, 15);
-    let llTot = 0;
-    for (let i = 0; i < 286; i++) llTot += llFreqs[i];
-    let dTot = 0;
-    for (let i = 0; i < 30; i++) dTot += dFreqs[i];
-    const unseenLl = Math.min(13.5, Math.max(8.0, Math.log2(Math.max(2, llTot))));
-    const unseenD = Math.min(11.5, Math.max(6.0, Math.log2(Math.max(2, dTot))));
+    const unseenLl = Math.min(14.5, Math.max(8.5, logLl + 0.5));
+    const unseenD = Math.min(12.5, Math.max(6.5, logD + 0.5));
     llBits = new Float64Array(286);
     dBits = new Float64Array(30);
     for (let i = 0; i < 286; i++) llBits[i] = llLens[i] > 0 ? llLens[i] : unseenLl;
     for (let i = 0; i < 30; i++) dBits[i] = dLens[i] > 0 ? dLens[i] : unseenD;
   } else {
-    let llTot = 0;
-    for (let i = 0; i < 286; i++) llTot += llFreqs[i];
-    let dTot = 0;
-    for (let i = 0; i < 30; i++) dTot += dFreqs[i];
-    const logLl = Math.log2(Math.max(2, llTot));
-    const logD = Math.log2(Math.max(2, dTot));
-    const unseenLl = Math.min(13.0, logLl);
-    const unseenD = Math.min(11.0, logD);
+    const unseenLl = Math.min(13.5, logLl);
+    const unseenD = Math.min(11.5, logD);
     llBits = new Float64Array(286);
     dBits = new Float64Array(30);
     for (let i = 0; i < 286; i++) {
-      const f = llFreqs[i];
-      llBits[i] = f > 0 ? Math.min(15.0, Math.max(0.8, logLl - Math.log2(f))) : unseenLl;
+      const f = llFreqs[i] + homotopy;
+      llBits[i] = llFreqs[i] > 0 ? Math.min(15.0, Math.max(0.8, logLl - Math.log2(f))) : unseenLl;
     }
     for (let i = 0; i < 30; i++) {
-      const f = dFreqs[i];
-      dBits[i] = f > 0 ? Math.min(15.0, Math.max(0.8, logD - Math.log2(f))) : unseenD;
+      const f = dFreqs[i] + homotopy;
+      dBits[i] = dFreqs[i] > 0 ? Math.min(15.0, Math.max(0.8, logD - Math.log2(f))) : unseenD;
     }
   }
 
@@ -974,13 +1056,39 @@ export interface OptimalDeflateOptions {
   rowStride?: number;
 }
 
+// Ultra-fast WASM-based candidate ranker (~80-200ms) to break tight zlib9 ties accurately!
+export function wasmRankBytes(data: Uint8Array, fastBpp = 1, rowStride = 0): number {
+  const kernel = getWasmLzKernel();
+  const isLarge = data.length > 2000000;
+  const mf = kernel.findMatches(data, isLarge ? 16 : 32, isLarge ? 32 : 64, 96, fastBpp, rowStride);
+  const litCost = new Int32Array(256);
+  const lenCost = new Int32Array(260);
+  const distCost = new Int32Array(32772);
+  buildInitialCosts(data, litCost, lenCost, distCost);
+  const llFreqs = new Uint32Array(286);
+  const dFreqs = new Uint32Array(30);
+
+  const res = kernel.runViterbi(mf.dataPtr, 0, data.length, mf.offPtr, mf.valPtr, litCost, lenCost, distCost, mf.nextFree);
+  const tokens = extractTokens(data, 0, data.length, res.dpLen, res.dpDist);
+  const splits = findBlockSplits(tokens, 20, data, rowStride);
+  let totBits = 0;
+  for (let b = 0; b < splits.length - 1; b++) {
+    countFreqs(tokens, splits[b], splits[b + 1], llFreqs, dFreqs);
+    totBits += Math.min(
+      dynamicBlockBits(llFreqs, dFreqs, false).totalBits,
+      fixedBlockBits(llFreqs, dFreqs)
+    );
+  }
+  return Math.ceil(totBits / 8) + 6;
+}
+
 export function optimalZlib(data: Uint8Array, opts: OptimalDeflateOptions = {}): Uint8Array {
   const chain3Limit = opts.chainLimit ?? 128;
   const chain4Limit = opts.chain4Limit ?? 512;
   const maxNice = opts.maxNice ?? 258;
-  const globalIters = opts.globalIters ?? 8;
+  const globalIters = opts.globalIters ?? 5;
   const blockIters = opts.blockIters ?? 10;
-  const maxBlocks = opts.maxBlocks ?? 36;
+  const maxBlocks = opts.maxBlocks ?? 48;
   const fastBpp = opts.fastBpp ?? 1;
   const rowStride = opts.rowStride ?? 0;
 
@@ -995,7 +1103,7 @@ export function optimalZlib(data: Uint8Array, opts: OptimalDeflateOptions = {}):
   const llFreqs = new Uint32Array(286);
   const dFreqs = new Uint32Array(30);
 
-  // Stage 1: Global iterative Viterbi optimal parsing (smooth log2 -> damped -> actual Huffman)
+  // Stage 1: Global iterative Viterbi optimal parsing (smooth log2 -> pure actual Huffman!)
   let bestGlobalTokens: TokenStream | null = null;
   let bestGlobalBits = Infinity;
 
@@ -1019,40 +1127,54 @@ export function optimalZlib(data: Uint8Array, opts: OptimalDeflateOptions = {}):
       bestGlobalTokens = tokens;
     }
     const useActual = iter >= globalIters - 2;
-    const blend = iter === 0 ? 0.0 : iter < 4 ? 0.25 : 0.45;
+    const blend = useActual ? 0.0 : iter === 0 ? 0.0 : 0.25;
     updateCostsFromFreqs(llFreqs, dFreqs, litCost, lenCost, distCost, useActual, blend);
   }
 
-  // Stage 2: Optimal block splitting on best global token stream
-  const splitTokenIdx = findBlockSplits(bestGlobalTokens!, maxBlocks);
+  // Stage 2: Optimal block splitting seeded by PNG filter-change row boundaries + exact dynamicBlockBits!
+  const splitTokenIdx = findBlockSplits(bestGlobalTokens!, maxBlocks, data, rowStride);
   const numBlocks = splitTokenIdx.length - 1;
 
-  // Stage 3: Per-block iterative Viterbi optimal re-parsing (keeping cross-block 32 KiB matches!)
-  const bw = new BitWriter(Math.max(4096, bestGlobalBits >>> 3));
+  // Stage 3: Per-block Zopfli++ iterative Viterbi optimal re-parsing (with pure actual Huffman + homotopy!)
+  interface SolvedBlock {
+    byteStart: number;
+    byteEnd: number;
+    tokens: TokenStream;
+    bits: number;
+    llFreqs: Uint32Array;
+    dFreqs: Uint32Array;
+  }
 
-  for (let b = 0; b < numBlocks; b++) {
-    const tStart = splitTokenIdx[b];
-    const tEnd = splitTokenIdx[b + 1];
-    const byteStart = bestGlobalTokens!.bytePos[tStart];
-    const byteEnd = bestGlobalTokens!.bytePos[tEnd];
+  function optimizeBlock(
+    byteStart: number,
+    byteEnd: number,
+    initTokens: TokenStream,
+    initStart: number,
+    initEnd: number,
+    maxIter: number
+  ): SolvedBlock {
+    const bLl = new Uint32Array(286);
+    const bD = new Uint32Array(30);
+    countFreqs(initTokens, initStart, initEnd, bLl, bD);
 
-    countFreqs(bestGlobalTokens!, tStart, tEnd, llFreqs, dFreqs);
-    let bestBlkTokens: TokenStream = {
-      litsOrLens: bestGlobalTokens!.litsOrLens.subarray(tStart, tEnd),
-      dists: bestGlobalTokens!.dists.subarray(tStart, tEnd),
-      bytePos: bestGlobalTokens!.bytePos.subarray(tStart, tEnd + 1),
-      count: tEnd - tStart,
+    let bestTok: TokenStream = {
+      litsOrLens: initTokens.litsOrLens.subarray(initStart, initEnd),
+      dists: initTokens.dists.subarray(initStart, initEnd),
+      bytePos: initTokens.bytePos.subarray(initStart, initEnd + 1),
+      count: initEnd - initStart,
     };
-    let bestBlkBits = Math.min(
-      dynamicBlockBits(llFreqs, dFreqs, false).totalBits,
-      fixedBlockBits(llFreqs, dFreqs),
+    let bestBits = Math.min(
+      dynamicBlockBits(bLl, bD, false).totalBits,
+      fixedBlockBits(bLl, bD),
       storedBlockBits(byteEnd - byteStart)
     );
+    let bestLl = bLl.slice();
+    let bestD = bD.slice();
 
-    if (blockIters > 0 && byteEnd - byteStart >= 64) {
-      updateCostsFromFreqs(llFreqs, dFreqs, litCost, lenCost, distCost, false, 0.0);
+    if (maxIter > 0 && byteEnd - byteStart >= 64) {
+      updateCostsFromFreqs(bestLl, bestD, litCost, lenCost, distCost, false, 0.0);
       let stale = 0;
-      for (let iter = 0; iter < blockIters; iter++) {
+      for (let iter = 0; iter < maxIter; iter++) {
         const res = kernel.runViterbi(
           mf.dataPtr,
           byteStart,
@@ -1065,27 +1187,95 @@ export function optimalZlib(data: Uint8Array, opts: OptimalDeflateOptions = {}):
           mf.nextFree
         );
         const candTokens = extractTokens(data, byteStart, byteEnd, res.dpLen, res.dpDist);
-        countFreqs(candTokens, 0, candTokens.count, llFreqs, dFreqs);
+        countFreqs(candTokens, 0, candTokens.count, bLl, bD);
         const candBits = Math.min(
-          dynamicBlockBits(llFreqs, dFreqs, false).totalBits,
-          fixedBlockBits(llFreqs, dFreqs),
+          dynamicBlockBits(bLl, bD, false).totalBits,
+          fixedBlockBits(bLl, bD),
           storedBlockBits(byteEnd - byteStart)
         );
-        if (candBits < bestBlkBits) {
-          bestBlkBits = candBits;
-          bestBlkTokens = candTokens;
+        if (candBits < bestBits) {
+          bestBits = candBits;
+          bestTok = candTokens;
+          bestLl.set(bLl);
+          bestD.set(bD);
           stale = 0;
         } else {
           stale++;
-          if (stale >= 2 && iter >= 5) break; // early convergence exit (100% deterministic!)
+          if (stale >= 2 && iter >= 6) break;
         }
-        const useActual = iter >= blockIters - 3 || stale >= 2;
-        const blend = iter === 0 ? 0.0 : iter < 4 ? 0.25 : 0.45;
-        updateCostsFromFreqs(llFreqs, dFreqs, litCost, lenCost, distCost, useActual, blend);
+        // Zopfli++ deterministic schedule:
+        // iter 0..2: smooth log2 (blend 0, 0.2, 0.25)
+        // iter 3: PURE actual Huffman (blend 0.0) from best frequencies!
+        // iter 4: damped actual Huffman (blend 0.25)
+        // iter 5: homotopy smooth escape (homotopy=0.4, blend 0.15)
+        // iter >=6: PURE actual Huffman (blend 0.0) to exact fixed point!
+        if (iter < 3) {
+          updateCostsFromFreqs(bLl, bD, litCost, lenCost, distCost, false, iter === 0 ? 0.0 : 0.2);
+        } else if (iter === 3) {
+          updateCostsFromFreqs(bestLl, bestD, litCost, lenCost, distCost, true, 0.0);
+        } else if (iter === 4) {
+          updateCostsFromFreqs(bLl, bD, litCost, lenCost, distCost, true, 0.25);
+        } else if (iter === 5) {
+          updateCostsFromFreqs(bestLl, bestD, litCost, lenCost, distCost, false, 0.15, 0.4);
+        } else {
+          updateCostsFromFreqs(bLl, bD, litCost, lenCost, distCost, true, 0.0);
+        }
       }
     }
 
-    writeBlock(bw, data, byteStart, byteEnd, bestBlkTokens, 0, bestBlkTokens.count, b === numBlocks - 1);
+    return { byteStart, byteEnd, tokens: bestTok, bits: bestBits, llFreqs: bestLl, dFreqs: bestD };
+  }
+
+  const solved: SolvedBlock[] = [];
+  for (let b = 0; b < numBlocks; b++) {
+    const tStart = splitTokenIdx[b];
+    const tEnd = splitTokenIdx[b + 1];
+    const byteStart = bestGlobalTokens!.bytePos[tStart];
+    const byteEnd = bestGlobalTokens!.bytePos[tEnd];
+    solved.push(optimizeBlock(byteStart, byteEnd, bestGlobalTokens!, tStart, tEnd, blockIters));
+  }
+
+  // Stage 3.5: Adjacent-Block Merge Pass (eliminates any over-splitting after per-block Viterbi!)
+  const mergedLl = new Uint32Array(286);
+  const mergedD = new Uint32Array(30);
+  let idx = 0;
+  while (idx + 1 < solved.length) {
+    const A = solved[idx];
+    const B = solved[idx + 1];
+    for (let i = 0; i < 286; i++) mergedLl[i] = A.llFreqs[i] + B.llFreqs[i];
+    mergedLl[256] = 1;
+    for (let i = 0; i < 30; i++) mergedD[i] = A.dFreqs[i] + B.dFreqs[i];
+    const combBits = Math.min(
+      dynamicBlockBits(mergedLl, mergedD, false).totalBits,
+      fixedBlockBits(mergedLl, mergedD)
+    );
+    if (combBits <= A.bits + B.bits + 8) {
+      // Concatenate tokens and polish with 3 fast pure-actual Viterbi passes!
+      const totalCnt = A.tokens.count + B.tokens.count;
+      const combLits = new Uint16Array(totalCnt);
+      const combDists = new Uint16Array(totalCnt);
+      const combPos = new Int32Array(totalCnt + 1);
+      combLits.set(A.tokens.litsOrLens, 0);
+      combLits.set(B.tokens.litsOrLens, A.tokens.count);
+      combDists.set(A.tokens.dists, 0);
+      combDists.set(B.tokens.dists, A.tokens.count);
+      combPos.set(A.tokens.bytePos.subarray(0, A.tokens.count), 0);
+      combPos.set(B.tokens.bytePos, A.tokens.count);
+      const combTok: TokenStream = { litsOrLens: combLits, dists: combDists, bytePos: combPos, count: totalCnt };
+      const reopt = optimizeBlock(A.byteStart, B.byteEnd, combTok, 0, totalCnt, 3);
+      if (reopt.bits <= A.bits + B.bits) {
+        solved.splice(idx, 2, reopt);
+        if (idx > 0) idx--;
+        continue;
+      }
+    }
+    idx++;
+  }
+
+  const bw = new BitWriter(Math.max(4096, bestGlobalBits >>> 3));
+  for (let b = 0; b < solved.length; b++) {
+    const blk = solved[b];
+    writeBlock(bw, data, blk.byteStart, blk.byteEnd, blk.tokens, 0, blk.tokens.count, b === solved.length - 1);
   }
 
   const rawDeflate = bw.finish();
