@@ -835,14 +835,19 @@ export function generateFilterCandidates(
     add('blk24r', buildBlockBrute(samples, width, height, bpp, 24, 5, true));
   } else {
     add('f4', applyFilterSeq(samples, width, height, bpp, new Uint8Array(height).fill(4)));
-    // On 3-4 bpp RGB/RGBA, blk24r + refinement crushes brute1 while saving 5s!
+    // On 3-4 bpp RGB/RGBA, blk24r (plus blk16r on 4-bpp RGBA) + refinement crushes brute1 cleanly!
+    if (bpp === 4) add('blk16r', buildBlockBrute(samples, width, height, bpp, 16, 5, true));
     add('blk24r', buildBlockBrute(samples, width, height, bpp, 24, 6, true));
   }
 
   out.sort((a, b) => a.screenBytes - b.screenBytes);
-  // Refine the #1 winner with Whole-Band Re-Typing + Sliding-8 + Transition-Row Coordinate Descent!
+  // Refine the #1 winner (and #2 on 4-bpp when close) with Whole-Band Re-Typing + Sliding-8 + Transition-Row CD!
   const refinedRaw = refineFilterRaw(samples, width, height, bpp, out[0].raw, true);
   add(`${out[0].name}+ref`, refinedRaw);
+  if (bpp === 4 && out.length >= 2 && out[1].screenBytes <= out[0].screenBytes * 1.015) {
+    const refined2 = refineFilterRaw(samples, width, height, bpp, out[1].raw, true);
+    add(`${out[1].name}+ref`, refined2);
+  }
 
   out.sort((a, b) => a.screenBytes - b.screenBytes);
   return out;
