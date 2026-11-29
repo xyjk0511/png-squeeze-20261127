@@ -844,7 +844,7 @@ export function generateFilterCandidates(
   // Refine the #1 winner (and #2 on 4-bpp when close) with Whole-Band Re-Typing + Sliding-8 + Transition-Row CD!
   const refinedRaw = refineFilterRaw(samples, width, height, bpp, out[0].raw, true);
   add(`${out[0].name}+ref`, refinedRaw);
-  if (bpp === 4 && out.length >= 2 && out[1].screenBytes <= out[0].screenBytes * 1.015) {
+  if (bpp === 4 && out.length >= 2 && out[1].screenBytes <= out[0].screenBytes * 1.008) {
     const refined2 = refineFilterRaw(samples, width, height, bpp, out[1].raw, true);
     add(`${out[1].name}+ref`, refined2);
   }

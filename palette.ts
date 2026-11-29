@@ -1114,6 +1114,8 @@ function generateCoset16Db4Candidates(
       }
       scan();
       for (let s = 0; s < 256; s++) if (pal[s] < 0) pal[s] = chosenPairs[0].bg;
+      const slotsByColor: number[][] = Array.from({ length: k }, () => []);
+      for (let s = 0; s < 256; s++) slotsByColor[pal[s]].push(s);
 
       const rowLen = width + 1;
       const fullIdx = new Uint8Array(height * width);
@@ -1232,14 +1234,49 @@ function generateCoset16Db4Candidates(
                 for (let r = 0; r < 4; r++) fullIdx[(yy + r) * width + x] = canonSlot[c0];
               }
             } else {
-              for (let r = 0; r < 4; r++) {
-                const c = colorIds[(yy + r) * width + x];
-                if (r > 0) {
-                  const want = (fullIdx[(yy + r - 1) * width + x] + 16) & 0xff;
-                  if (pal[want] === c) { fullIdx[(yy + r) * width + x] = want; continue; }
-                }
-                fullIdx[(yy + r) * width + x] = canonSlot[c];
+              // Fast O(k) 4-row mini-DP for mixed columns: maximize +16 hits on r=1,2,3!
+              const c0 = colorIds[yy * width + x];
+              const c1 = colorIds[(yy + 1) * width + x];
+              const c2 = colorIds[(yy + 2) * width + x];
+              const c3 = colorIds[(yy + 3) * width + x];
+              const s0List = slotsByColor[c0];
+              const leftS = x > 0 ? fullIdx[yy * width + x - 1] : 0;
+              // Precompute best r=1..3 suffix starting at r=1 (O(|s1List|))
+              let bestSub1 = canonSlot[c1], bestSub2 = canonSlot[c2], bestSub3 = canonSlot[c3], bestSubSc = -1;
+              const s1List = slotsByColor[c1];
+              for (let j = 0; j < s1List.length; j++) {
+                const b1 = s1List[j];
+                const bw2 = (b1 + 16) & 0xff;
+                const bh2 = pal[bw2] === c2;
+                const b2 = bh2 ? bw2 : canonSlot[c2];
+                const bw3 = (b2 + 16) & 0xff;
+                const bh3 = pal[bw3] === c3;
+                const bsc = (bh2 ? 100 : 0) + (bh3 ? 100 : 0);
+                if (bsc > bestSubSc) { bestSubSc = bsc; bestSub1 = b1; bestSub2 = b2; bestSub3 = bh3 ? bw3 : canonSlot[c3]; }
               }
+              let bestS0 = canonSlot[c0], bestS1 = bestSub1, bestS2 = bestSub2, bestS3 = bestSub3;
+              let bestScore = bestSubSc;
+              for (let i = 0; i < s0List.length; i++) {
+                const a0 = s0List[i];
+                const leftBonus = a0 === leftS ? 10 : Math.abs(a0 - leftS) <= 4 ? 3 : 0;
+                const w1 = (a0 + 16) & 0xff;
+                if (pal[w1] === c1) {
+                  const w2 = (w1 + 16) & 0xff;
+                  const h2 = pal[w2] === c2;
+                  const a2 = h2 ? w2 : canonSlot[c2];
+                  const w3 = (a2 + 16) & 0xff;
+                  const h3 = pal[w3] === c3;
+                  const sc = 100 + (h2 ? 100 : 0) + (h3 ? 100 : 0) + leftBonus;
+                  if (sc > bestScore) { bestScore = sc; bestS0 = a0; bestS1 = w1; bestS2 = a2; bestS3 = h3 ? w3 : canonSlot[c3]; }
+                } else {
+                  const sc = bestSubSc + leftBonus;
+                  if (sc > bestScore) { bestScore = sc; bestS0 = a0; bestS1 = bestSub1; bestS2 = bestSub2; bestS3 = bestSub3; }
+                }
+              }
+              fullIdx[yy * width + x] = bestS0;
+              fullIdx[(yy + 1) * width + x] = bestS1;
+              fullIdx[(yy + 2) * width + x] = bestS2;
+              fullIdx[(yy + 3) * width + x] = bestS3;
             }
           }
           const ro0 = yy * rowLen;
@@ -1317,8 +1354,8 @@ function generateCoset16Db4Candidates(
       for (let b = 0; b < nB; b++) {
         const y0 = b * B;
         const y1 = Math.min(height, y0 + B);
-        const zC = deflateSync(raw.subarray(y0 * rowLen, y1 * rowLen), { level: 6, memLevel: 8 }).length;
-        const zF = deflateSync(f0Raw.subarray(y0 * rowLen, y1 * rowLen), { level: 6, memLevel: 8 }).length;
+        const zC = deflateSync(raw.subarray(y0 * rowLen, y1 * rowLen), { level: 4, memLevel: 8 }).length;
+        const zF = deflateSync(f0Raw.subarray(y0 * rowLen, y1 * rowLen), { level: 4, memLevel: 8 }).length;
         deltas[b] = zF - zC;
       }
       let bestP = 0;
@@ -1338,8 +1375,8 @@ function generateCoset16Db4Candidates(
         let snapCost = Infinity;
         for (let y = winLo; y <= winHi; y++) {
           if (raw[y * rowLen] === 2) continue;
-          const zL = deflateSync(f0Raw.subarray(Math.max(0, y - 32) * rowLen, y * rowLen), { level: 6, memLevel: 8 }).length;
-          const zR = deflateSync(raw.subarray(y * rowLen, Math.min(height, y + 32) * rowLen), { level: 6, memLevel: 8 }).length;
+          const zL = deflateSync(f0Raw.subarray(Math.max(0, y - 32) * rowLen, y * rowLen), { level: 4, memLevel: 8 }).length;
+          const zR = deflateSync(raw.subarray(y * rowLen, Math.min(height, y + 32) * rowLen), { level: 4, memLevel: 8 }).length;
           if (zL + zR < snapCost) { snapCost = zL + zR; snapP = y; }
         }
         bestP = snapP;
@@ -1365,8 +1402,8 @@ function generateCoset16Db4Candidates(
         let snapCost = Infinity;
         for (let y = winLo; y <= winHi; y++) {
           if (raw[y * rowLen] === 2) continue;
-          const zL = deflateSync(raw.subarray(Math.max(bestP, y - 32) * rowLen, y * rowLen), { level: 6, memLevel: 8 }).length;
-          const zR = deflateSync(f0Raw.subarray(y * rowLen, Math.min(height, y + 32) * rowLen), { level: 6, memLevel: 8 }).length;
+          const zL = deflateSync(raw.subarray(Math.max(bestP, y - 32) * rowLen, y * rowLen), { level: 4, memLevel: 8 }).length;
+          const zR = deflateSync(f0Raw.subarray(y * rowLen, Math.min(height, y + 32) * rowLen), { level: 4, memLevel: 8 }).length;
           if (zL + zR < snapCost) { snapCost = zL + zR; snapS = y; }
         }
         bestS = snapS;
