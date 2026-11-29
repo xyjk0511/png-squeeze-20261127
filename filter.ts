@@ -830,9 +830,9 @@ export function generateFilterCandidates(
   add('f0', applyFilterSeq(samples, width, height, bpp, new Uint8Array(height).fill(0)));
   if (bpp === 1) {
     add('f2', applyFilterSeq(samples, width, height, bpp, new Uint8Array(height).fill(2)));
-    // On 1-bpp grey, brute1_4 excels on noisy photos (i004), while blk24r excels on crisp UI (i008)!
-    add('brute1', buildBlockBrute(samples, width, height, bpp, 1, 4, false));
-    add('blk24r', buildBlockBrute(samples, width, height, bpp, 24, 6, true));
+    // On 1-bpp grey, brute1 (fast level 3) excels on noisy photos (i004), while blk24r excels on crisp UI (i008)!
+    add('brute1', buildBlockBrute(samples, width, height, bpp, 1, 3, false));
+    add('blk24r', buildBlockBrute(samples, width, height, bpp, 24, 5, true));
   } else {
     add('f4', applyFilterSeq(samples, width, height, bpp, new Uint8Array(height).fill(4)));
     // On 3-4 bpp RGB/RGBA, blk24r + refinement crushes brute1 while saving 5s!

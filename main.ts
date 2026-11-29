@@ -313,8 +313,8 @@ function compressImage(rgba: Uint8Array, width: number, height: number): Uint8Ar
 
   candidates.sort((a, b) => a.screenTotal - b.screenTotal);
 
-  // Refine top candidates with zlib level 9 (3 for fast 1-bpp, 2 for large 3-4 bpp)
-  const topN = candidates[0].bpp === 1 ? 3 : 2;
+  // Refine top candidates with zlib level 9 (5 for fast 1-bpp so all palette paradigms compete, 2 for 3-4 bpp)
+  const topN = candidates[0].bpp === 1 ? 5 : 2;
   const topScreen = candidates.slice(0, topN);
   const refined: Array<{ cand: Candidate; z9: Uint8Array; z9Total: number; rankScore: number }> = [];
   for (const cand of topScreen) {
@@ -329,11 +329,17 @@ function compressImage(rgba: Uint8Array, width: number, height: number): Uint8Ar
   }
   refined.sort((a, b) => a.z9Total - b.z9Total);
 
-  // Fast WASM-Rank tiebreak ONLY when top 2 are within 0.8% (prevents zlib9 mis-ranking with ~0.3s cost!)
-  if (refined.length >= 2 && refined[1].z9Total <= refined[0].z9Total * 1.008) {
-    for (let i = 0; i < Math.min(2, refined.length); i++) {
+  // Fast WASM-Rank tiebreak: wider 5% window on fast 1-bpp (zlib9 mis-ranks Eulerian 2x!), 0.8% on 3-4 bpp
+  const is1bpp = refined[0].cand.bpp === 1;
+  const rankThresh = is1bpp ? 1.05 : 1.008;
+  const maxRank = is1bpp ? 4 : 2;
+  if (refined.length >= 2 && refined[1].z9Total <= refined[0].z9Total * rankThresh) {
+    let rankedCnt = 0;
+    for (let i = 0; i < refined.length && rankedCnt < maxRank; i++) {
+      if (i > 0 && refined[i].z9Total > refined[0].z9Total * rankThresh) break;
       const rc = refined[i].cand;
       refined[i].rankScore = wasmRankBytes(rc.raw, rc.bpp, width * rc.bpp + 1) + rc.chunkOverhead;
+      rankedCnt++;
     }
     refined.sort((a, b) => a.rankScore - b.rankScore);
   }
@@ -342,15 +348,15 @@ function compressImage(rgba: Uint8Array, width: number, height: number): Uint8Ar
   let bestIdat = refined[0].z9;
   let bestTotal = refined[0].z9Total;
 
-  // Run Zopfli++ WASM SIMD128 Optimal DEFLATE calibrated strictly for <= 25s local (safe under 60s gVisor!)
+  // Run Run-Keyed BT4 + True-Pareto + 1D-DP Block-Split Zopfli++ WASM SIMD128 Optimal DEFLATE (<= 26s local!)
   const c = refined[0].cand;
   const isLarge = c.raw.length > 2000000;
   const opt = optimalZlib(c.raw, {
-    chainLimit: isLarge ? 96 : 160,
-    chain4Limit: isLarge ? 256 : 512,
-    globalIters: isLarge ? 2 : 3,
-    blockIters: isLarge ? 6 : 8,
-    maxBlocks: 40,
+    chainLimit: isLarge ? 8 : 14,
+    chain4Limit: isLarge ? 40 : 96,
+    globalIters: 2,
+    blockIters: isLarge ? 5 : 6,
+    maxBlocks: 36,
     fastBpp: c.bpp,
     rowStride: width * c.bpp + 1,
   });

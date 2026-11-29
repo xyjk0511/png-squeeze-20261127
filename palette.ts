@@ -1209,7 +1209,134 @@ export function generateDuplicatePaletteCandidates(
     });
   }
 
-  // 3. Vertical Eulerian 2x Superstring (Filter 0 & Filter 1 heads)
+  // 3. Path-Merge Maximum-Weight Vertical Eulerian 2x (minimal PLTE + zero-exception 2x + ident 1x!)
+  const hasTrans = colors.some((c) => c.a !== 255);
+  if (!hasTrans && k <= 128) {
+    const ident = new Uint8Array(height);
+    for (let y = 1; y < height; y++) {
+      let same = true;
+      const r0 = (y - 1) * width, r1 = y * width;
+      for (let x = 0; x < width; x++) if (colorIds[r1 + x] !== colorIds[r0 + x]) { same = false; break; }
+      if (same) ident[y] = 1;
+    }
+    const vDir = new Int32Array(k * k);
+    for (let y = 0; y + 1 < height; y++) {
+      if (ident[y + 1]) continue;
+      const r0 = y * width, r1 = r0 + width;
+      for (let x = 0; x < width; x++) vDir[colorIds[r0 + x] * k + colorIds[r1 + x]]++;
+    }
+    const edges: Array<{ u: number; v: number; w: number }> = [];
+    for (let u = 0; u < k; u++) {
+      for (let v = 0; v < k; v++) {
+        const w = vDir[u * k + v];
+        if (w > 0) edges.push({ u, v, w });
+      }
+    }
+    edges.sort((a, b) => b.w - a.w || a.u - b.u || a.v - b.v);
+    const chains: number[][] = [];
+    const present = new Uint8Array(k);
+    let missing = k;
+    let usedSlots = 0;
+    const covered = new Uint8Array(k * k);
+    const markP = (c: number) => { if (!present[c]) { present[c] = 1; missing--; } };
+    for (const e of edges) {
+      if (covered[e.u * k + e.v]) continue;
+      const { u, v } = e;
+      if (u === v) {
+        if (usedSlots + missing + 1 > 256) continue;
+        if (present[u]) {
+          for (const ch of chains) {
+            const idx = ch.indexOf(u);
+            if (idx >= 0) { ch.splice(idx + 1, 0, u); usedSlots++; covered[u * k + u] = 1; break; }
+          }
+        } else {
+          chains.push([u, u]); usedSlots += 2; markP(u); covered[u * k + u] = 1;
+        }
+        continue;
+      }
+      let merged = false;
+      for (let i = 0; i < chains.length && !merged; i++) {
+        if (chains[i][chains[i].length - 1] !== u) continue;
+        for (let j = 0; j < chains.length; j++) {
+          if (i === j || chains[j][0] !== v) continue;
+          chains[i] = chains[i].concat(chains[j]);
+          chains.splice(j, 1);
+          covered[u * k + v] = 1;
+          merged = true;
+          break;
+        }
+      }
+      if (merged) continue;
+      const tIdx = chains.findIndex((ch) => ch[ch.length - 1] === u);
+      if (tIdx >= 0 && usedSlots + missing + (present[v] ? 1 : 0) <= 256) {
+        chains[tIdx].push(v); usedSlots++; markP(v); covered[u * k + v] = 1; continue;
+      }
+      const hIdx = chains.findIndex((ch) => ch[0] === v);
+      if (hIdx >= 0 && usedSlots + missing + (present[u] ? 1 : 0) <= 256) {
+        chains[hIdx].unshift(u); usedSlots++; markP(u); covered[u * k + v] = 1; continue;
+      }
+      const netAdd = (present[u] ? 1 : 0) + (present[v] ? 1 : 0);
+      if (usedSlots + missing + netAdd <= 256) {
+        chains.push([u, v]); usedSlots += 2; markP(u); markP(v); covered[u * k + v] = 1;
+      }
+    }
+    const pal: number[] = [];
+    for (const ch of chains) for (const c of ch) pal.push(c);
+    for (let c = 0; c < k; c++) if (!present[c]) pal.push(c);
+    const L = pal.length;
+    const slotP1 = new Int16Array(k * k).fill(-1);
+    const canon = new Int16Array(k).fill(-1);
+    for (let s = 0; s < L; s++) {
+      if (canon[pal[s]] === -1) canon[pal[s]] = s;
+      if (s + 1 < L && slotP1[pal[s] * k + pal[s + 1]] === -1) slotP1[pal[s] * k + pal[s + 1]] = s;
+    }
+    const rowLen = width + 1;
+    const fullIdx = new Uint8Array(height * width);
+    const fullRaw = new Uint8Array(height * rowLen);
+    let yy = 0;
+    while (yy < height) {
+      if (yy > 0 && ident[yy]) {
+        fullIdx.set(fullIdx.subarray((yy - 1) * width, yy * width), yy * width);
+        fullRaw[yy * rowLen] = 2;
+        yy++;
+        continue;
+      }
+      let use2 = yy + 1 < height && !ident[yy + 1];
+      if (use2) {
+        let errs = 0;
+        const o0 = yy * width, o1 = o0 + width;
+        for (let x = 0; x < width; x++) if (slotP1[colorIds[o0 + x] * k + colorIds[o1 + x]] < 0) errs++;
+        if (errs > 0) use2 = false;
+      }
+      if (use2) {
+        const o0 = yy * width, o1 = o0 + width;
+        for (let x = 0; x < width; x++) {
+          const s = slotP1[colorIds[o0 + x] * k + colorIds[o1 + x]];
+          fullIdx[o0 + x] = s;
+          fullIdx[o1 + x] = s + 1;
+        }
+        fullRaw[yy * rowLen] = 0;
+        fullRaw.set(fullIdx.subarray(o0, o0 + width), yy * rowLen + 1);
+        fullRaw[(yy + 1) * rowLen] = 2;
+        fullRaw.fill(1, (yy + 1) * rowLen + 1, (yy + 2) * rowLen);
+        yy += 2;
+      } else {
+        const o0 = yy * width;
+        for (let x = 0; x < width; x++) fullIdx[o0 + x] = canon[colorIds[o0 + x]];
+        fullRaw[yy * rowLen] = 0;
+        fullRaw.set(fullIdx.subarray(o0, o0 + width), yy * rowLen + 1);
+        yy++;
+      }
+    }
+    const plte = new Uint8Array(L * 3);
+    for (let s = 0; s < L; s++) {
+      const c = colors[pal[s]];
+      plte[s * 3] = c.r; plte[s * 3 + 1] = c.g; plte[s * 3 + 2] = c.b;
+    }
+    out.push({ name: 'maxwt-eul2x-F0', plte, trns: null, chunkOverhead: 12 + L * 3, raw: fullRaw });
+  }
+
+  // 4. Vertical Eulerian 2x Superstring (Filter 0 & Filter 1 heads)
   const pEul = buildVerticalEulerian2xPalette(colors, colorIds, width, height);
   if (pEul) {
     out.push({
